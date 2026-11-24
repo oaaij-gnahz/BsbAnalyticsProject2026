@@ -151,3 +151,52 @@ group_avg_with_iqr |>
   dplyr::arrange(-.data[[sprintf("iqr_%s", feature_to_inspect)]]) |>
   head(10) |>
   gt::gt() |> gt::as_latex() |> sprintf() |> cat()
+
+# 
+plot_and_save_onepitch <- function(
+    df_group_avg, df_model_data_cde, df_player_name, cde_grid_matrix, pitcher_fullname, 
+    pitch_type, bat_side, save_path, x_label, title_str = NULL
+  ){
+  font_size = 20
+  if (is.null(title_str)) {
+    title_str <- "Observed distribution"
+  }
+  pitcher_id <- df_player_name |>
+    dplyr::filter(name_full == pitcher_fullname) |>
+    dplyr::pull(player_id)
+  plot_obj <- plot_group_cde_histograms(
+    df_group_avg,
+    df_model_data_cde,
+    cde_grid_matrix,
+    pitcher_id,
+    pitch_type,
+    bat_side,
+    df_player_name,
+    x_label,
+    title_str,
+    n = 10L
+  )
+  ggplot2::ggsave(
+    filename = save_path,
+    plot = plot_obj,
+    device = ragg::agg_png,
+    width = 9,
+    height = 6,
+    units = "in",
+    dpi = 300
+  )
+}
+
+plot_and_save_onepitch(
+  group_avg, model_data_cde, player_name, cde_grid_matrix, 
+  "Cristopher Sánchez", "SI", "R", 
+  sprintf("%s/sanchez_rfcdeUnivariate_%s_SI.png", results_dir, feature_to_inspect), 
+  feature_to_inspect, title_str = "Cristopher Sanchez | SI | R"
+)
+
+plot_and_save_onepitch(
+  group_avg, model_data_cde, player_name, cde_grid_matrix, 
+  "Cristopher Sánchez", "CH", "R", 
+  sprintf("%s/sanchez_rfcdeUnivariate_%s_CH.png", results_dir, feature_to_inspect), 
+  feature_to_inspect, title_str = "Cristopher Sanchez | CH | R"
+)

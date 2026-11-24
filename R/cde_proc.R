@@ -176,3 +176,144 @@ conditional_density_iqr <- function(data, cde_grid_matrix) {
     row.names = rownames(data)
   )
 }
+
+plot_group_cde_histograms <- function(
+    group_avg,
+    model_data_cde,
+    cde_grid_matrix,
+    pitcher_id,
+    pitch_type,
+    bat_side,
+    player_name,
+    x_label, title_str,
+    n = 10L
+) {
+  grid <- as.matrix(cde_grid_matrix)
+  group_cols <- c("pitcher_id", "pitch_type", "bat_side")
+
+  if (!is.data.frame(group_avg) || !is.data.frame(model_data_cde)) {
+    stop("group_avg and model_data_cde must be data frames.")
+  }
+  if (!is.numeric(grid) || ncol(grid) != 1L || nrow(grid) < 2L ||
+      any(!is.finite(grid)) || anyDuplicated(grid[, 1L])) {
+    stop("cde_grid_matrix must be a finite univariate grid with unique points.")
+  }
+  if (!is.numeric(n) || length(n) != 1L || is.na(n) ||
+      !is.finite(n) || n < 1L || n != as.integer(n)) {
+    stop("n must be a positive integer.")
+  }
+  n <- as.integer(n)
+  if (!all(group_cols %in% names(group_avg)) ||
+      !all(c(group_cols, "game_id", "batter_id") %in% names(model_data_cde))) {
+    stop("The input data must contain pitcher_id, pitch_type, bat_side, game_id, and batter_id.")
+  }
+  if (!is.data.frame(player_name) ||
+      !all(c("player_id", "name_full") %in% names(player_name))) {
+    stop("player_name must contain player_id and name_full columns.")
+  }
+  if (anyDuplicated(as.character(player_name$player_id))) {
+    stop("player_name must contain at most one row per player_id.")
+  }
+
+  group_avg_match <- dplyr::filter(
+    group_avg,
+    .data$pitcher_id == .env$pitcher_id,
+    .data$pitch_type == .env$pitch_type,
+    .data$bat_side == .env$bat_side
+  )
+  if (nrow(group_avg_match) != 1L) {
+    stop("Expected exactly one matching group_avg row; found ",
+         nrow(group_avg_match), ".")
+  }
+
+  group_data <- dplyr::filter(
+    model_data_cde,
+    .data$pitcher_id == .env$pitcher_id,
+    .data$pitch_type == .env$pitch_type,
+    .data$bat_side == .env$bat_side
+  )
+  if (nrow(group_data) < n) {
+    stop("The requested group has ", nrow(group_data),
+         " individual CDE rows; at least ", n, " are required.")
+  }
+
+  density_cols <- paste0("cde_bin_", seq_len(nrow(grid)))
+  if (!all(density_cols %in% names(group_data)) ||
+      !all(density_cols %in% names(group_avg_match))) {
+    stop("Both input data frames must contain one cde_bin column per grid point.")
+  }
+  density <- as.matrix(group_data[, density_cols, drop = FALSE])
+  average_density <- as.matrix(group_avg_match[, density_cols, drop = FALSE])
+  if (!is.numeric(density) || any(!is.finite(density)) || any(density < 0) ||
+      !is.numeric(average_density) || any(!is.finite(average_density)) ||
+      any(average_density < 0)) {
+    stop("CDE values must be finite and non-negative.")
+  }
+  average_density <- as.numeric(average_density[1L, ])
+
+  sampled <- sample.int(nrow(group_data), n)
+  selected <- group_data[sampled, , drop = FALSE]
+  density <- density[sampled, , drop = FALSE]
+  grid_order <- order(grid[, 1L])
+  x <- grid[grid_order, 1L]
+  density <- density[, grid_order, drop = FALSE]
+
+  batter_names <- player_name$name_full[
+    match(as.character(selected$batter_id), as.character(player_name$player_id))
+  ]
+  if (anyNA(batter_names) || any(!nzchar(as.character(batter_names)))) {
+    stop("A batter_id in the sampled CDE rows has no name in player_name.")
+  }
+  batter_names <- as.character(batter_names)
+
+  if ("event_index" %in% names(selected)) {
+    labels <- paste0(
+      "Game ", as.character(selected$game_id), ", event ",
+      as.character(selected$event_index),
+      " - ", batter_names
+    )
+  } else {
+    labels <- paste0("Game ", as.character(selected$game_id),
+                     " - ", batter_names)
+  }
+  labels <- make.unique(labels)
+
+  plot_data <- data.frame(
+    value = rep(x, times = n),
+    density = as.vector(t(density)),
+    label = rep(labels, each = length(x))
+  )
+  average_data <- data.frame(
+    value = x,
+    density = average_density[grid_order],
+    label = "Group average"
+  )
+  plot_data <- rbind(plot_data, average_data)
+  plot_data$label <- factor(
+    plot_data$label,
+    levels = c(labels, "Group average")
+  )
+  line_colors <- stats::setNames(
+    c(grDevices::hcl.colors(length(labels), palette = "Dynamic"), "black"),
+    c(labels, "Group average")
+  )
+
+  ggplot2::ggplot(
+    plot_data,
+    ggplot2::aes(
+      x = .data$value,
+      y = .data$density,
+      color = .data$label,
+      group = .data$label
+    )
+  ) +
+    ggplot2::geom_line(linewidth = 0.7) +
+    ggplot2::scale_color_manual(values = line_colors) +
+    ggplot2::labs(
+      x = if (is.null(colnames(grid))) x_label else colnames(grid)[1L],
+      y = "Estimated density",
+      color = "Game - batter",
+      title = title_str,
+    ) +
+    ggplot2::theme_minimal()
+}
