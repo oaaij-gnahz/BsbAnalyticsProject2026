@@ -18,7 +18,7 @@ conditional_density_moments <- function(
 ) {
   # Calculate the moments (mean, cov) for each row in data.
   # each row in data contains a probability density function stored as a series of columns
-  # cde_grid_matrix is (n_bins, n_vars); each column represents the PDF eval points for corresponding variable.
+  # cde_grid_matrix is (n_gridpoints, n_var) indicating the locations of the grid points
   grid <- as.matrix(cde_grid_matrix)
 
   if (!is.data.frame(data) || !is.numeric(grid) || nrow(grid) < 1L ||
@@ -188,6 +188,12 @@ plot_group_cde_histograms <- function(
     x_label, title_str,
     n = 10L
 ) {
+  # lineplot histograms of CDE for
+  # (1) group avg (black) and 
+  # (2) 10 CDEs calcualted from 10 arbitrary batted ball events
+  # overlaid on the same plot, given pitcher_id, pitch_type and bat_side;
+  # currently only supports univariate
+  # cde_grid_matrix should be `(n_grid_points, n_vars)`
   grid <- as.matrix(cde_grid_matrix)
   group_cols <- c("pitcher_id", "pitch_type", "bat_side")
 
