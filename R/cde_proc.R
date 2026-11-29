@@ -1,5 +1,335 @@
 # Code for processing RFCDE results (dealing with uni- or multivariate densities)
 
+# Validates a Cartesian grid and describes its axis bins and cell ordering.
+# Inputs: `cde_grid` is an n_cells x n_features numeric matrix; `cell_volumes`
+# is a positive finite vector of length n_cells in prediction-column order.
+# Output: a list of sorted axes, bin widths/edges, per-cell axis indices, and
+# linear indices matching `expand.grid()` order.
+.cde_grid_layout <- function(cde_grid, cell_volumes) {
+  grid <- as.matrix(cde_grid)
+  if (!is.numeric(grid) || nrow(grid) < 1L || ncol(grid) < 1L ||
+      any(!is.finite(grid))) {
+    stop("cde_grid must be a non-empty finite numeric matrix.")
+  }
+  if (!is.numeric(cell_volumes) || length(cell_volumes) != nrow(grid) ||
+      any(!is.finite(cell_volumes)) || any(cell_volumes <= 0)) {
+    stop("cell_volumes must contain one positive finite value per grid cell.")
+  }
+
+  axes <- lapply(seq_len(ncol(grid)), function(j) sort(unique(grid[, j])))
+  dimensions <- lengths(axes)
+  if (any(dimensions < 2L) || prod(dimensions) != nrow(grid)) {
+    stop("cde_grid must be a complete Cartesian grid with at least two points per axis.")
+  }
+
+  grid_indices <- vapply(seq_len(ncol(grid)), function(j) {
+    match(grid[, j], axes[[j]])
+  }, integer(nrow(grid)))
+  if (is.null(dim(grid_indices))) {
+    grid_indices <- matrix(grid_indices, ncol = 1L)
+  }
+  strides <- c(1, cumprod(dimensions)[-length(dimensions)])
+  linear_indices <- 1 + rowSums(
+    sweep(grid_indices - 1L, 2L, strides, `*`)
+  )
+  if (anyDuplicated(linear_indices)) {
+    stop("cde_grid must not contain duplicate grid cells.")
+  }
+
+  edges <- lapply(axes, function(axis) {
+    spacing <- diff(axis)
+    if (any(!is.finite(spacing)) || any(spacing <= 0)) {
+      stop("Each grid axis must be finite and strictly increasing.")
+    }
+    c(
+      axis[1L] - spacing[1L] / 2,
+      (axis[-1L] + axis[-length(axis)]) / 2,
+      axis[length(axis)] + spacing[length(spacing)] / 2
+    )
+  })
+
+  list(
+    grid = grid,
+    axes = axes,
+    dimensions = dimensions,
+    edges = edges,
+    widths = lapply(edges, diff),
+    grid_indices = grid_indices,
+    linear_indices = linear_indices
+  )
+}
+
+# Bins finite observations using cell edges, clamping finite out-of-range values.
+# Inputs: numeric `values` and a strictly increasing numeric `edges` vector.
+# Output: integer bin indices aligned with `values`; non-finite values are NA.
+bin_cde_observations <- function(values, edges) {
+  if (!is.numeric(values) || !is.numeric(edges) || length(edges) < 2L ||
+      any(!is.finite(edges)) || any(diff(edges) <= 0)) {
+    stop("values must be numeric and edges must be finite and strictly increasing.")
+  }
+  bins <- findInterval(values, edges, rightmost.closed = TRUE)
+  bins[is.finite(values) & values < edges[1L]] <- 1L
+  bins[is.finite(values) & values > edges[length(edges)]] <-
+    length(edges) - 1L
+  bins[!is.finite(values)] <- NA_integer_
+  as.integer(bins)
+}
+
+# Converts one prediction vector or a matrix of row-wise predictions to a matrix.
+# Inputs: numeric `cde_pred` with one value per grid cell (vector) or one
+# prediction per row (matrix), and integer `n_grid` giving the number of cells.
+# Output: list containing an n_samples x n_grid matrix and a vector-input flag.
+.cde_prediction_matrix <- function(cde_pred, n_grid) {
+  was_vector <- is.null(dim(cde_pred))
+  if (was_vector) {
+    if (!is.numeric(cde_pred) || length(cde_pred) != n_grid) {
+      stop("A prediction vector must contain one value per grid cell.")
+    }
+    predictions <- matrix(cde_pred, nrow = 1L)
+  } else {
+    predictions <- as.matrix(cde_pred)
+    if (!is.numeric(predictions) || ncol(predictions) != n_grid ||
+        nrow(predictions) < 1L) {
+      stop("Prediction matrices must have one column per grid cell and at least one row.")
+    }
+  }
+  if (any(!is.finite(predictions)) || any(predictions < 0)) {
+    stop("CDE predictions must be finite and non-negative.")
+  }
+  list(predictions = predictions, was_vector = was_vector)
+}
+
+# Integrates prediction rows over grid cells to obtain normalization constants.
+# Inputs: numeric `cde_pred` as an n_grid vector or n_samples x n_grid matrix,
+# and positive finite `cell_volumes` of length n_grid.
+# Output: a positive finite normalizing mass for each prediction row.
+cde_probability_normalizer <- function(cde_pred, cell_volumes) {
+  if (!is.numeric(cell_volumes) || !length(cell_volumes) ||
+      any(!is.finite(cell_volumes)) || any(cell_volumes <= 0)) {
+    stop("cell_volumes must be positive finite numeric values.")
+  }
+  prediction_info <- .cde_prediction_matrix(cde_pred, length(cell_volumes))
+  normalizing_mass <- drop(
+    prediction_info$predictions %*% cell_volumes
+  )
+  if (any(!is.finite(normalizing_mass)) || any(normalizing_mass <= 0)) {
+    stop("Every CDE prediction row must have positive finite integrated mass.")
+  }
+  as.numeric(normalizing_mass)
+}
+
+# Evaluates normalized joint CDE density or cell probability mass.
+# Inputs: `cde_pred` is an n_grid vector or n_samples x n_grid matrix;
+# `cde_grid` is n_grid x n_features; `cell_volumes` is length n_grid;
+# optional `eval_point` is one feature vector or an n_points x n_features matrix.
+# `cde_unit` is "density" or "mass"; `normalizing_mass` optionally supplies
+# matching precomputed integrals. A matrix of points must have one row per
+# prediction row, except one prediction row may be evaluated at many points.
+# Without eval_point, output is a feature-axis tensor for a vector input or
+# that tensor with samples last for a matrix input. With eval_point, output is
+# one value per point (NA for non-finite points); finite out-of-grid points
+# use the nearest edge cell.
+eval_cde_prob <- function(
+    cde_pred,
+    cde_grid,
+    cell_volumes,
+    eval_point = NULL,
+    cde_unit = "density",
+    normalizing_mass = NULL
+) {
+  if (length(cde_unit) != 1L || is.na(cde_unit) ||
+      !cde_unit %in% c("density", "mass")) {
+    stop("cde_unit must be either 'density' or 'mass'.")
+  }
+  layout <- .cde_grid_layout(cde_grid, cell_volumes)
+  prediction_info <- .cde_prediction_matrix(cde_pred, nrow(layout$grid))
+  predictions <- prediction_info$predictions
+  n_samples <- nrow(predictions)
+
+  if (is.null(normalizing_mass)) {
+    normalizing_mass <- cde_probability_normalizer(
+      predictions, cell_volumes
+    )
+  }
+  if (!is.numeric(normalizing_mass) ||
+      length(normalizing_mass) != n_samples ||
+      any(!is.finite(normalizing_mass)) || any(normalizing_mass <= 0)) {
+    stop("normalizing_mass must contain one positive finite value per prediction row.")
+  }
+
+  normalized_density <- sweep(predictions, 1L, normalizing_mass, `/`)
+  grid_values <- if (cde_unit == "mass") {
+    sweep(normalized_density, 2L, cell_volumes, `*`)
+  } else {
+    normalized_density
+  }
+
+  if (is.null(eval_point)) {
+    output_dimensions <- c(layout$dimensions, n_samples)
+    output <- array(NA_real_, dim = output_dimensions)
+    n_grid <- nrow(layout$grid)
+    for (i in seq_len(n_samples)) {
+      output[(i - 1L) * n_grid + layout$linear_indices] <- grid_values[i, ]
+    }
+    if (prediction_info$was_vector) {
+      dim(output) <- layout$dimensions
+    }
+    return(output)
+  }
+
+  if (is.null(dim(eval_point))) {
+    if (!is.numeric(eval_point) ||
+        length(eval_point) != length(layout$dimensions)) {
+      stop("An evaluation point vector must contain one value per grid axis.")
+    }
+    points <- matrix(eval_point, nrow = 1L)
+  } else {
+    points <- as.matrix(eval_point)
+    if (!is.numeric(points) || ncol(points) != length(layout$dimensions) ||
+        nrow(points) < 1L) {
+      stop("Evaluation-point matrices must have one column per grid axis and at least one row.")
+    }
+  }
+  if (n_samples > 1L && nrow(points) != n_samples) {
+    stop("For multiple prediction rows, provide one evaluation point per row.")
+  }
+  prediction_rows <- if (n_samples == 1L) {
+    rep(1L, nrow(points))
+  } else {
+    seq_len(n_samples)
+  }
+  point_bins <- matrix(
+    NA_integer_,
+    nrow = nrow(points),
+    ncol = length(layout$dimensions)
+  )
+  for (j in seq_along(layout$dimensions)) {
+    point_bins[, j] <- bin_cde_observations(
+      points[, j], layout$edges[[j]]
+    )
+  }
+  valid_points <- stats::complete.cases(point_bins)
+  strides <- c(1, cumprod(layout$dimensions)[-length(layout$dimensions)])
+  linear_bins <- rep(NA_integer_, nrow(points))
+  linear_bins[valid_points] <- 1L + rowSums(sweep(
+    point_bins[valid_points, , drop = FALSE] - 1L,
+    2L,
+    strides,
+    `*`
+  ))
+  grid_rows <- match(linear_bins[valid_points], layout$linear_indices)
+  values <- rep(NA_real_, nrow(points))
+  values[valid_points] <- grid_values[
+    cbind(prediction_rows[valid_points], grid_rows)
+  ]
+  values
+}
+
+# Integrates out all but one feature and evaluates its marginal distribution.
+# Inputs: `cde_pred` is an n_grid vector or n_samples x n_grid matrix;
+# `cde_grid` is n_grid x n_features; `cell_volumes` is length n_grid;
+# `feature` is an axis index or its column name; optional `eval_point` is one
+# value or one value per prediction row (a vector density may take many values).
+# `cde_unit` is "density" or "mass"; `normalizing_mass` may reuse matching
+# precomputed row integrals. Multiple evaluation values are allowed for one
+# prediction row; otherwise provide one value per prediction row. Without
+# eval_point, output is a bin vector or n_samples x n_bins matrix. With
+# eval_point, output is one value per point, with NA for non-finite points and
+# edge-cell clamping for finite out-of-grid points.
+eval_cde_marginal <- function(
+    cde_pred,
+    cde_grid,
+    cell_volumes,
+    feature,
+    eval_point = NULL,
+    cde_unit = "density",
+    normalizing_mass = NULL
+) {
+  if (length(cde_unit) != 1L || is.na(cde_unit) ||
+      !cde_unit %in% c("density", "mass")) {
+    stop("cde_unit must be either 'density' or 'mass'.")
+  }
+  layout <- .cde_grid_layout(cde_grid, cell_volumes)
+  prediction_info <- .cde_prediction_matrix(cde_pred, nrow(layout$grid))
+  predictions <- prediction_info$predictions
+  n_samples <- nrow(predictions)
+
+  if (is.character(feature) && length(feature) == 1L) {
+    grid_names <- colnames(layout$grid)
+    if (is.null(grid_names) || !feature %in% grid_names) {
+      stop("A character feature must match a cde_grid column name.")
+    }
+    feature <- match(feature, grid_names)
+  }
+  if (!is.numeric(feature) || length(feature) != 1L ||
+      is.na(feature) || feature != as.integer(feature) ||
+      feature < 1L || feature > ncol(layout$grid)) {
+    stop("feature must identify one cde_grid axis by index or column name.")
+  }
+  feature <- as.integer(feature)
+
+  if (is.null(normalizing_mass)) {
+    normalizing_mass <- cde_probability_normalizer(
+      predictions, cell_volumes
+    )
+  }
+  if (!is.numeric(normalizing_mass) ||
+      length(normalizing_mass) != n_samples ||
+      any(!is.finite(normalizing_mass)) || any(normalizing_mass <= 0)) {
+    stop("normalizing_mass must contain one positive finite value per prediction row.")
+  }
+
+  n_bins <- layout$dimensions[feature]
+  marginal_mass <- matrix(0, nrow = n_samples, ncol = n_bins)
+  weighted_predictions <- sweep(predictions, 2L, cell_volumes, `*`)
+  for (bin in seq_len(n_bins)) {
+    grid_rows <- which(layout$grid_indices[, feature] == bin)
+    marginal_mass[, bin] <- rowSums(
+      weighted_predictions[, grid_rows, drop = FALSE]
+    ) / normalizing_mass
+  }
+  marginal <- if (cde_unit == "density") {
+    sweep(marginal_mass, 2L, layout$widths[[feature]], `/`)
+  } else {
+    marginal_mass
+  }
+
+  if (is.null(eval_point)) {
+    if (prediction_info$was_vector) {
+      return(as.numeric(marginal[1L, ]))
+    }
+    return(marginal)
+  }
+
+  if (is.null(dim(eval_point))) {
+    if (!is.numeric(eval_point)) {
+      stop("eval_point must be numeric.")
+    }
+    points <- eval_point
+  } else {
+    points <- as.matrix(eval_point)
+    if (!is.numeric(points) || ncol(points) != 1L || nrow(points) < 1L) {
+      stop("Marginal evaluation-point matrices must have one numeric column.")
+    }
+    points <- points[, 1L]
+  }
+  if (n_samples > 1L && length(points) != n_samples) {
+    stop("For multiple prediction rows, provide one marginal evaluation point per row.")
+  }
+  prediction_rows <- if (n_samples == 1L) {
+    rep(1L, length(points))
+  } else {
+    seq_len(n_samples)
+  }
+  bins <- bin_cde_observations(points, layout$edges[[feature]])
+  valid_points <- !is.na(bins)
+  values <- rep(NA_real_, length(points))
+  values[valid_points] <- marginal[
+    cbind(prediction_rows[valid_points], bins[valid_points])
+  ]
+  values
+}
+
 cbind_cde_data <- function(model_data, cde_matrix) {
   # model_data is the input data frame with `n_samples` rows where each row is a sample
   # cde_matrix is (n_samples, cde_grid_size) matrix that stores the density estimate for each row

@@ -1,7 +1,11 @@
+source("R/cde_proc.R")
+
 results_dir <- "output/rfcde_bivariate"
-required_columns <- c("pitcher_id")
-plot_metadata_columns <- c("batter_name", "game_id", "event_index")
-CDE_UNIT <- "density" # "density" or "mass"
+# required_columns <- c("pitcher_id")
+required_columns <- c("pitcher_id", "pitch_type") # defines how baselines are grouped
+plot_metadata_columns <- c("batter_id", "pitch_type", "game_id", "event_index")
+
+CDE_UNIT <- "mass" # "density" or "mass"
 
 # response_features.txt is comma-separated; each name identifies a response
 # column in the data and the corresponding dimension in the CDE grid.
@@ -85,18 +89,6 @@ for (j in seq_along(grid_dimensions)) {
     axis_widths[[j]][match(grid[[j]], grid_axes[[j]])]
 }
 
-# values is a numeric vector of observed responses; edges are increasing cell
-# boundaries. Returns one cell index per value, clamping finite out-of-grid
-# values to the nearest edge cell and leaving non-finite values as NA.
-bin_observations <- function(values, edges) {
-  bins <- findInterval(values, edges, rightmost.closed = TRUE)
-  bins[is.finite(values) & values < edges[1L]] <- 1L
-  bins[is.finite(values) & values > edges[length(edges)]] <-
-    length(edges) - 1L
-  bins[!is.finite(values)] <- NA_integer_
-  as.integer(bins)
-}
-
 # response_matrix: n_data_rows x n_features; finite_response has one flag per row.
 response_matrix <- as.matrix(data[, feature_names, drop = FALSE])
 finite_response <- rowSums(!is.finite(response_matrix)) == 0L
@@ -104,7 +96,7 @@ valid_rows <- which(
   finite_response &
     stats::complete.cases(data[, required_columns, drop = FALSE])
 )
-stopifnot(length(valid_rows)==nrow(response_matrix), "Expects response matrix to have all valid feature values; found infinite-valued responses")
+stopifnot(length(valid_rows)==nrow(response_matrix))
 if (!length(valid_rows)) {
   stop("No samples have finite responses and complete grouping values.")
 }
@@ -116,7 +108,7 @@ n_grid <- ncol(valid_pred)
 
 # bin_matrix: n_valid x n_features; each entry is the observed value's cell.
 bin_matrix <- vapply(seq_along(feature_names), function(j) {
-  bin_observations(valid_data[[feature_names[j]]], grid_edges[[j]])
+  bin_cde_observations(valid_data[[feature_names[j]]], grid_edges[[j]])
 }, integer(n_valid))
 if (is.null(dim(bin_matrix))) {
   bin_matrix <- matrix(
@@ -138,61 +130,35 @@ for (j in seq_along(feature_names)) {
 }
 linear_bin <- as.integer(linear_bin)
 
-# Matrix-vector product integrates each predicted density over the grid;
-# model_mass has one normalizing constant per sample. Should be close to 1.0 sans numerical issue
-model_mass <- drop(valid_pred %*% cell_volumes)
-if (any(!is.finite(model_mass)) || any(model_mass <= 0)) {
-  stop("Every valid RFCDE density row must have positive finite integrated mass.")
-}
+# Reuse one integral per prediction row for joint scores, marginal scores, and plots.
+model_mass <- cde_probability_normalizer(valid_pred, cell_volumes)
 model_loglik <- rep(-Inf, n_valid)
-# Select the joint density value at each sample's cell and return one log score.
-if (CDE_UNIT == "density") { 
-  model_loglik[inside_grid] <- log(
-    valid_pred[cbind(which(inside_grid), linear_bin[inside_grid])] /
-      model_mass[inside_grid]
-  )
-} else if (CDE_UNIT == "mass") {
-   model_loglik[inside_grid] <- log(
-    valid_pred[cbind(which(inside_grid), linear_bin[inside_grid])] /
-      model_mass[inside_grid] * cell_volumes[linear_bin[inside_grid]]
-  )
-} else {
-  stop("invalid `CDE_UNIT`: expects 'density' or 'mass'")
-}
+joint_probability <- eval_cde_prob(
+  valid_pred,
+  grid,
+  cell_volumes,
+  eval_point = as.matrix(valid_data[, feature_names, drop = FALSE]),
+  cde_unit = CDE_UNIT,
+  normalizing_mass = model_mass
+)
+model_loglik[inside_grid] <- log(joint_probability[inside_grid])
 
 # model_marginal_loglik: n_valid x n_features, holding one score per feature.
 model_marginal_loglik <- matrix(
   -Inf, nrow = n_valid, ncol = length(feature_names),
   dimnames = list(NULL, feature_names)
 )
-# grid_indices: n_grid_points x n_features; rows map prediction columns to cells.
-grid_indices <- arrayInd(seq_len(n_grid), .dim = grid_dimensions)
 for (j in seq_along(feature_names)) {
-  # marginal_mass: n_valid x number-of-bins-for-feature-j.
-  marginal_mass <- matrix(0, nrow = n_valid, ncol = grid_dimensions[j])
-  for (bin in seq_len(grid_dimensions[j])) {
-    grid_columns <- which(grid_indices[, j] == bin)
-    # The selected prediction slice is n_valid x cells-in-this-marginal-bin;
-    # summing its volume-weighted columns integrates out all other features.
-    marginal_mass[, bin] <- rowSums(
-      valid_pred[, grid_columns, drop = FALSE] *
-        rep(cell_volumes[grid_columns], each = n_valid)
-    ) / model_mass
-  }
-  observed_bins <- bin_matrix[, j]
-  in_range <- !is.na(observed_bins)
-  if (CDE_UNIT == "density"){
-    model_marginal_loglik[in_range, j] <- log(
-      marginal_mass[cbind(which(in_range), observed_bins[in_range])] /
-        axis_widths[[j]][observed_bins[in_range]]
-    )
-  } else if (CDE_UNIT == "mass") {
-    model_marginal_loglik[in_range, j] <- log(
-      marginal_mass[cbind(which(in_range), observed_bins[in_range])]
-    )
-  } else {
-    stop("invalid `CDE_UNIT`: expects 'density' or 'mass'")
-  }
+  marginal_probability <- eval_cde_marginal(
+    valid_pred,
+    grid,
+    cell_volumes,
+    feature = j,
+    eval_point = valid_data[[feature_names[j]]],
+    cde_unit = CDE_UNIT,
+    normalizing_mass = model_mass
+  )
+  model_marginal_loglik[, j] <- log(marginal_probability)
 }
 
 # ----------------------------------------------------------------------------
@@ -349,53 +315,101 @@ write.csv(
 )
 print(summary_table, row.names = FALSE)
 
-# pitcher_identity is a value from valid_data$pitcher_id. The function samples
-# 10 events for that pitcher and saves one PNG per event, returning the paths.
-# Each PNG compares joint RFCDE and empirical densities side-by-side, plus both
-# marginal density comparisons; observed outcomes are marked on every panel.
-plot_pitcher_examples <- function(pitcher_identity) {
+# The function samples 10 events for the named pitcher and saves one PNG per
+# event, returning the paths. `cde_unit` selects density or cell probability
+# mass for the joint and marginal comparisons.
+plot_pitcher_examples <- function(
+    pitcher_name,
+    player_name,
+    pitch_type = NULL,
+    viz_subdir = "examples_viz",
+    cde_unit = CDE_UNIT,
+    n_examples = 10L
+) {
   if (length(feature_names) != 2L) {
     stop("Joint example visualizations require exactly two response features.")
+  }
+  if (length(pitcher_name) != 1L || is.na(pitcher_name) ||
+      !nzchar(trimws(as.character(pitcher_name)))) {
+    stop("pitcher_name must be one non-empty full name.")
+  }
+  pitcher_name <- as.character(pitcher_name)
+  if (length(cde_unit) != 1L || is.na(cde_unit) ||
+      !cde_unit %in% c("density", "mass")) {
+    stop("cde_unit must be either 'density' or 'mass'.")
+  }
+  if (!is.data.frame(player_name) ||
+      !all(c("player_id", "name_full") %in% names(player_name))) {
+    stop("player_name must contain player_id and name_full columns.")
+  }
+  if (anyDuplicated(as.character(player_name$player_id))) {
+    stop("player_name must contain at most one row per player_id.")
   }
   if (!"pitcher_id" %in% names(valid_data)) {
     stop("valid_data must include pitcher_id.")
   }
-  pitcher_rows <- which(
-    as.character(valid_data$pitcher_id) == as.character(pitcher_identity)
+  pitcher_matches <- which(
+    as.character(player_name$name_full) == pitcher_name
   )
+  if (length(pitcher_matches) != 1L) {
+    stop(sprintf(
+      "Expected one player named %s in player_name; found %d.",
+      pitcher_name, length(pitcher_matches)
+    ))
+  }
+  pitcher_id <- player_name$player_id[pitcher_matches]
+  if (is.null(pitch_type)) {
+    pitcher_rows <- which(
+      as.character(valid_data$pitcher_id) == as.character(pitcher_id)
+    )
+  } else {
+    pitcher_rows <- which(
+      (as.character(valid_data$pitcher_id) == as.character(pitcher_id)) &
+      (as.character(valid_data$pitch_type) == as.character(pitch_type))
+    )
+  }
+  
   if (!length(pitcher_rows)) {
     stop(sprintf("No valid batted-ball events found for pitcher %s.",
-                 pitcher_identity))
+                 pitcher_name))
   }
-  if (length(pitcher_rows) < 10L) {
+  if (length(pitcher_rows) < n_examples) {
     stop(sprintf(
-      "Pitcher %s has only %d valid events; 10 are required.",
-      pitcher_identity, length(pitcher_rows)
+      "Pitcher %s has only %d valid events; %d are required.",
+      pitcher_name, length(pitcher_rows), n_examples
     ))
   }
 
-  output_dir <- file.path(results_dir, "examples_viz")
+  output_dir <- file.path(results_dir, viz_subdir)
   dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
   if (!dir.exists(output_dir)) {
     stop("Could not create the examples_viz output directory.")
   }
 
-  sampled_rows <- sample(pitcher_rows, size = 10L) # 10 indices into valid_data.
+  sampled_rows <- sample(pitcher_rows, size = n_examples) # sampled indices into valid_data.
   lapply(sampled_rows, function(sample_row) {
-    # model_density and group_counts each have one value per grid cell.
-    model_density <- valid_pred[sample_row, ] / model_mass[sample_row]
+    # Model values and empirical counts each have one value per grid cell.
+    model_values <- as.vector(eval_cde_prob(
+      valid_pred[sample_row, ],
+      grid,
+      cell_volumes,
+      cde_unit = cde_unit,
+      normalizing_mass = model_mass[sample_row]
+    ))
     group_counts <- tabulate(
       linear_bin[pitcher_rows],
       nbins = nrow(grid)
     )
-    baseline_density <- group_counts /
-      (length(pitcher_rows) * cell_volumes)
+    baseline_values <- if (cde_unit == "density") {
+      group_counts / (length(pitcher_rows) * cell_volumes)
+    } else {
+      group_counts / length(pitcher_rows)
+    }
 
-    # joint_plot_data: n_grid_points x (n_features + 4), including cell sizes
-    # for correctly sized tiles when grid spacing is not uniform.
+    # Include cell sizes for correctly sized tiles with nonuniform grids.
     joint_plot_data <- grid
-    joint_plot_data$rfcde_density <- model_density
-    joint_plot_data$baseline_density <- baseline_density
+    joint_plot_data$rfcde_value <- model_values
+    joint_plot_data$baseline_value <- baseline_values
     joint_plot_data$cell_width <- axis_widths[[1L]][
       match(grid[[1L]], grid_axes[[1L]])
     ]
@@ -403,15 +417,17 @@ plot_pitcher_examples <- function(pitcher_identity) {
       match(grid[[2L]], grid_axes[[2L]])
     ]
 
-    # Each marginal density vector has one value per axis grid point and
-    # integrates the joint density over all other axes.
-    model_marginal_density <- vector("list", length(feature_names))
+    # Each marginal vector has one value per axis grid point.
+    model_marginal_values <- vector("list", length(feature_names))
     for (j in seq_along(feature_names)) {
-      marginal_mass <- vapply(seq_len(grid_dimensions[j]), function(bin) {
-        grid_columns <- which(grid_indices[, j] == bin)
-        sum(model_density[grid_columns] * cell_volumes[grid_columns])
-      }, numeric(1))
-      model_marginal_density[[j]] <- marginal_mass / axis_widths[[j]]
+      model_marginal_values[[j]] <- eval_cde_marginal(
+        valid_pred[sample_row, ],
+        grid,
+        cell_volumes,
+        feature = j,
+        cde_unit = cde_unit,
+        normalizing_mass = model_mass[sample_row]
+      )
     }
 
     # marginal_plot_data has two rows per axis grid point (one per estimate).
@@ -420,15 +436,18 @@ plot_pitcher_examples <- function(pitcher_identity) {
         bin_matrix[pitcher_rows, j],
         nbins = grid_dimensions[j]
       )
-      baseline_marginal_density <- baseline_counts /
-        (length(pitcher_rows) * axis_widths[[j]])
+      baseline_marginal_values <- if (cde_unit == "density") {
+        baseline_counts / (length(pitcher_rows) * axis_widths[[j]])
+      } else {
+        baseline_counts / length(pitcher_rows)
+      }
       n_axis_points <- grid_dimensions[j]
       data.frame(
         feature = feature_names[j],
         value = rep(grid_axes[[j]], times = 2L),
-        density = c(
-          model_marginal_density[[j]],
-          baseline_marginal_density
+        estimate = c(
+          model_marginal_values[[j]],
+          baseline_marginal_values
         ),
         distribution = rep(c("RFCDE", "Empirical"), each = n_axis_points)
       )
@@ -445,13 +464,14 @@ plot_pitcher_examples <- function(pitcher_identity) {
       value = as.numeric(observed[1L, feature_names, drop = TRUE])
     )
 
-    joint_plot <- function(density_column, title) {
+    unit_label <- if (cde_unit == "density") "Density" else "Probability mass"
+    joint_plot <- function(value_column, title) {
       ggplot2::ggplot(
         joint_plot_data,
         ggplot2::aes(
           x = .data[[feature_names[1L]]],
           y = .data[[feature_names[2L]]],
-          fill = .data[[density_column]]
+          fill = .data[[value_column]]
         )
       ) +
         ggplot2::geom_tile(
@@ -467,8 +487,8 @@ plot_pitcher_examples <- function(pitcher_identity) {
         ) +
         ggplot2::scale_fill_gradient(
           low = "white",
-          high = if (density_column == "rfcde_density") "#2166AC" else "#B2182B",
-          name = "Density"
+          high = if (value_column == "rfcde_value") "#2166AC" else "#B2182B",
+          name = unit_label
         ) +
         ggplot2::labs(
           title = title,
@@ -478,13 +498,15 @@ plot_pitcher_examples <- function(pitcher_identity) {
         ggplot2::theme_minimal()
     }
 
-    model_joint_plot <- joint_plot("rfcde_density", "RFCDE joint density")
+    model_joint_plot <- joint_plot(
+      "rfcde_value", sprintf("RFCDE joint %s", tolower(unit_label))
+    )
     baseline_joint_plot <- joint_plot(
-      "baseline_density", "Empirical joint density"
+      "baseline_value", sprintf("Empirical joint %s", tolower(unit_label))
     )
     marginal_plot <- ggplot2::ggplot(
       marginal_plot_data,
-      ggplot2::aes(x = value, y = density, color = distribution)
+      ggplot2::aes(x = value, y = estimate, color = distribution)
     ) +
       ggplot2::geom_line(linewidth = 0.7) +
       ggplot2::geom_vline(
@@ -499,18 +521,30 @@ plot_pitcher_examples <- function(pitcher_identity) {
         values = c(RFCDE = "#2166AC", Empirical = "#B2182B")
       ) +
       ggplot2::labs(
-        title = "Marginal densities",
+        title = sprintf("Marginal %s", tolower(unit_label)),
         x = NULL,
-        y = "Density",
+        y = unit_label,
         color = NULL
       ) +
       ggplot2::theme_minimal()
 
     metadata <- valid_data[sample_row, plot_metadata_columns, drop = FALSE]
+    batter_match <- match(
+      as.character(metadata$batter_id),
+      as.character(player_name$player_id)
+    )
+    batter_name <- as.character(player_name$name_full[batter_match])
+    if (is.na(batter_match) || is.na(batter_name) || !nzchar(batter_name)) {
+      stop(sprintf(
+        "Batter ID %s has no name in player_name.",
+        as.character(metadata$batter_id)
+      ))
+    }
     title <- sprintf(
-      "Pitcher ID: %s | Batter: %s\nGame ID: %s | Event ID: %s",
-      pitcher_identity,
-      metadata$batter_name,
+      "Pitcher: %s | Pitch type: %s | Batter: %s\nGame ID: %s | Event ID: %s",
+      pitcher_name,
+      as.character(metadata$pitch_type),
+      batter_name,
       metadata$game_id,
       metadata$event_index
     )
@@ -519,7 +553,10 @@ plot_pitcher_examples <- function(pitcher_identity) {
       baseline_joint_plot,
       marginal_plot,
       layout_matrix = matrix(c(1L, 2L, 3L, 3L), nrow = 2L, byrow = TRUE),
-      top = grid::textGrob(title, gp = grid::gpar(fontsize = 13))
+      top = grid::textGrob(
+        title,
+        gp = grid::gpar(fontsize = 13, col = "black")
+      )
     )
 
     safe_token <- function(value) {
@@ -528,23 +565,25 @@ plot_pitcher_examples <- function(pitcher_identity) {
     output_path <- file.path(
       output_dir,
       sprintf(
-        "pitcher_%s_game_%s_event_%s_row_%d.png",
-        safe_token(pitcher_identity),
+        "%s_%s_%s_%s_%s.png",
+        safe_token(pitcher_name),
+        safe_token(metadata$pitch_type),
+        safe_token(batter_name),
         safe_token(metadata$game_id),
-        safe_token(metadata$event_index),
-        valid_rows[sample_row]
+        safe_token(metadata$event_index)
       )
     )
     ggplot2::ggsave(
       filename = output_path,
       plot = event_plot,
+      device = ragg::agg_png,
       width = 13,
       height = 9,
-      dpi = 160
+      dpi = 160,
+      bg = "white"
     )
     output_path
-  }) |>
-    unlist(use.names = FALSE)
+  })
 }
 
 years = c(2026)
@@ -552,8 +591,7 @@ source("R/data_loader.R")
 player <- get_players(years, "./data")
 player_name <- player |>
   dplyr::select(player_id, name_full)
-pitcher_fullname <- "Bailey Ober"
-pitcher_id <- player_name |>
-    dplyr::filter(name_full == pitcher_fullname) |>
-    dplyr::pull(player_id)
-plot_pitcher_examples(pitcher_id)
+pitcher_fullname <- 
+plot_pitcher_examples(
+  "Bailey Ober", player_name, pitch_type = "CH", viz_subdir = "example_viz_ober_CH", cde_unit = CDE_UNIT
+  )
