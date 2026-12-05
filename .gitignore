@@ -4,3 +4,4 @@ output/
 **.Rhistory
 **.RData
 **.Ruserdata
+**/__pycache__/**
