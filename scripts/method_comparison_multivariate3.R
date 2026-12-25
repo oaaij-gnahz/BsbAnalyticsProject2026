@@ -1,6 +1,6 @@
 source("R/cde_proc.R")
 
-results_dir <- "output/rfcde_mvpy"
+results_dir <- "output/rfcde_mvpy20261222_full"
 # required_columns <- c("pitcher_id")
 required_columns <- c("pitcher_id", "pitch_type") # defines how baselines are grouped
 plot_metadata_columns <- c(
@@ -9,6 +9,12 @@ plot_metadata_columns <- c(
 )
 
 CDE_UNIT <- "mass" # "density" or "mass"
+BASELINE_PRIOR_STRENGTH <- 1
+if (length(BASELINE_PRIOR_STRENGTH) != 1L ||
+    !is.finite(BASELINE_PRIOR_STRENGTH) ||
+    BASELINE_PRIOR_STRENGTH < 0) {
+  stop("BASELINE_PRIOR_STRENGTH must be a finite non-negative number.")
+}
 
 # response_features.txt is comma-separated; each name identifies a response
 # column in the data and the corresponding dimension in the CDE grid.
@@ -28,6 +34,7 @@ if (!length(feature_names) || any(!nzchar(feature_names)) ||
 }
 
 data_all <- readRDS(file.path(results_dir, "data_with_valid_input.rds"))
+split_manifest <- readRDS(file.path(results_dir, "split_manifest.rds"))
 data_columns <- unique(c(required_columns, feature_names, plot_metadata_columns))
 if (!all(data_columns %in% names(data_all))) {
   stop("The input data is missing required grouping, response, or plot metadata columns.")
@@ -57,14 +64,42 @@ cde_grid_compact <- RcppCNPy::npyLoad(
 pred <- RcppCNPy::npyLoad(
   file.path(results_dir, "cde_pred.npy")
 )
+prediction_indices <- RcppCNPy::npyLoad(
+  file.path(results_dir, "prediction_row_indices.npy"), type="integer"
+)
+train_indices_used <- RcppCNPy::npyLoad(
+  file.path(results_dir, "train_row_indices_used.npy"), type="integer"
+)
+train_indices <- as.integer(split_manifest$train_indices)
+heldout_indices <- as.integer(split_manifest$heldout_indices)
+eligible_indices <- as.integer(split_manifest$eligible_indices)
+if (anyDuplicated(c(train_indices, heldout_indices)) ||
+    !setequal(c(train_indices, heldout_indices), eligible_indices) ||
+    any(eligible_indices < 1L | eligible_indices > nrow(data_all))) {
+  stop("The saved train/held-out indices do not partition eligible input rows.")
+}
+if (!is.numeric(pred) || nrow(pred) != length(prediction_indices) ||
+    anyDuplicated(prediction_indices) ||
+    any(prediction_indices < 1L | prediction_indices > nrow(data_all))) {
+  stop("Prediction row indices do not align with data_with_valid_input.")
+}
+if (anyDuplicated(train_indices_used) ||
+    !all(train_indices_used %in% train_indices) ||
+    any(train_indices_used %in% heldout_indices)) {
+  stop("Effective training indices do not match the saved split manifest.")
+}
+if (anyDuplicated(c(train_indices, heldout_indices)) ||
+    any(c(train_indices, heldout_indices) < 1L) ||
+    any(c(train_indices, heldout_indices) > nrow(data_all))) {
+  stop("The saved split indices are invalid for data_with_valid_input.")
+}
 # cde_grid_compact: n_axis_points x n_features; pred: n_data_rows x n_grid_points.
 if (!is.numeric(cde_grid_compact) || ncol(cde_grid_compact) !=
     length(feature_names) || any(!is.finite(cde_grid_compact))) {
   stop("The compact CDE grid must have one finite numeric column per feature.")
 }
-if (!is.numeric(pred) || nrow(pred) != nrow(data) ||
-    any(!is.finite(pred)) || any(pred < 0)) {
-  stop("The CDE prediction matrix must be finite, non-negative, and aligned with the data.")
+if (any(!is.finite(pred)) || any(pred < 0)) {
+  stop("The CDE prediction matrix must be finite and non-negative.")
 }
 
 # shouldn't be necessry since each col is already unique and sorted
@@ -82,6 +117,17 @@ names(grid) <- feature_names
 # grid: n_grid_points x n_features, ordered with the first feature varying fastest.
 if (nrow(grid) != ncol(pred)) {
   stop("The CDE prediction columns do not align with the Cartesian grid.")
+}
+# don't do transpose somehow
+prediction_grid <- RcppCNPy::npyLoad(
+  file.path(results_dir, "cde_prediction_grid.npy"), dotranspose=FALSE
+)
+if (!is.matrix(prediction_grid) ||
+    !identical(dim(prediction_grid), dim(as.matrix(grid))) ||
+    !isTRUE(all.equal(
+      unname(prediction_grid), unname(as.matrix(grid)), tolerance = 0
+    ))) {
+  stop("Python prediction grid ordering does not match R expand.grid ordering.")
 }
 
 grid_edges <- lapply(grid_axes, function(axis) {
@@ -104,20 +150,25 @@ for (j in seq_along(grid_dimensions)) {
     axis_widths[[j]][match(grid[[j]], grid_axes[[j]])]
 }
 
-# response_matrix: n_data_rows x n_features; finite_response has one flag per row.
+# Score only prediction-covered rows that belong to the effective train or
+# selected held-out partition.
 response_matrix <- as.matrix(data[, feature_names, drop = FALSE])
 finite_response <- rowSums(!is.finite(response_matrix)) == 0L
-valid_rows <- which(
-  finite_response &
-    stats::complete.cases(data[, required_columns, drop = FALSE])
-)
-stopifnot(length(valid_rows)==nrow(response_matrix))
+complete_groups <- stats::complete.cases(data[, required_columns, drop = FALSE])
+score_candidates <- sort(unique(c(
+  intersect(prediction_indices, train_indices_used),
+  intersect(prediction_indices, heldout_indices)
+)))
+valid_rows <- score_candidates[
+  finite_response[score_candidates] & complete_groups[score_candidates]
+]
 if (!length(valid_rows)) {
-  stop("No samples have finite responses and complete grouping values.")
+  stop("No eligible train or held-out rows have prediction coverage.")
 }
-# valid_data: n_valid x selected data columns; valid_pred: n_valid x n_grid_points.
+# valid_data and valid_pred are aligned by the saved full-table row indices.
 valid_data <- data[valid_rows, , drop = FALSE]
-valid_pred <- pred[valid_rows, , drop = FALSE]
+valid_pred <- pred[match(valid_rows, prediction_indices), , drop = FALSE]
+score_partition <- ifelse(valid_rows %in% train_indices_used, "train", "heldout")
 n_valid <- nrow(valid_data)
 n_grid <- ncol(valid_pred)
 
@@ -144,6 +195,35 @@ for (j in seq_along(feature_names)) {
     (bin_matrix[inside_grid, j] - 1) * grid_strides[j]
 }
 linear_bin <- as.integer(linear_bin)
+
+baseline_rows <- train_indices_used[
+  finite_response[train_indices_used] & complete_groups[train_indices_used]
+]
+if (!length(baseline_rows)) {
+  stop("No effective training rows have complete responses and grouping values for the empirical baseline.")
+}
+baseline_data <- data[baseline_rows, , drop = FALSE]
+baseline_bin_matrix <- vapply(seq_along(feature_names), function(j) {
+  bin_cde_observations(
+    baseline_data[[feature_names[j]]], grid_edges[[j]]
+  )
+}, integer(nrow(baseline_data)))
+if (is.null(dim(baseline_bin_matrix))) {
+  baseline_bin_matrix <- matrix(
+    baseline_bin_matrix,
+    nrow = nrow(baseline_data),
+    ncol = length(feature_names)
+  )
+}
+colnames(baseline_bin_matrix) <- feature_names
+baseline_inside_grid <- stats::complete.cases(baseline_bin_matrix)
+baseline_linear_bin <- rep(NA_integer_, nrow(baseline_data))
+baseline_linear_bin[baseline_inside_grid] <- 1L
+for (j in seq_along(feature_names)) {
+  baseline_linear_bin[baseline_inside_grid] <-
+    baseline_linear_bin[baseline_inside_grid] +
+    (baseline_bin_matrix[baseline_inside_grid, j] - 1L) * grid_strides[j]
+}
 
 # Reuse one integral per prediction row for joint scores, marginal scores, and plots.
 model_mass <- cde_probability_normalizer(valid_pred, cell_volumes)
@@ -179,59 +259,85 @@ for (j in seq_along(feature_names)) {
 # ----------------------------------------------------------------------------
 # -------Calculate baseline log likelihoods (by grouping)---------------------
 # ----------------------------------------------------------------------------
-# Baseline score vectors and matrix have one row per valid sample.
+# Baseline score vectors are evaluated on valid samples, using counts from
+# effective training rows only.
 baseline_loglik <- rep(-Inf, n_valid)
 baseline_marginal_loglik <- matrix(
   -Inf, nrow = n_valid, ncol = length(feature_names),
   dimnames = list(NULL, feature_names)
 )
+combined_group_data <- rbind(
+  baseline_data[, required_columns, drop = FALSE], # RFCDE training data
+  valid_data[, required_columns, drop = FALSE] # valid RFCDE training + held-out data
+)
 group_index <- do.call(
   interaction,
-  c(unname(valid_data[required_columns]), list(drop = TRUE, lex.order = TRUE))
+  c(unname(combined_group_data), list(drop = TRUE, lex.order = TRUE))
 )
-# group_members is a list of sample-row indices, one element per group.
-group_members <- split(seq_len(n_valid), group_index, drop = TRUE)
+group_members <- split(seq_len(nrow(combined_group_data)), group_index, drop = TRUE)
 baseline_group_size <- integer(n_valid)
+n_baseline <- nrow(baseline_data)
 
 for (members in group_members) {
-  group_size <- length(members)
-  baseline_group_size[members] <- group_size
+  baseline_members <- members[members <= n_baseline]
+  score_members <- members[members > n_baseline] - n_baseline
+  if (!length(score_members)) next
+  group_size <- length(baseline_members)
+  baseline_group_size[score_members] <- group_size
+  if (!group_size) next
 
-  in_group_grid <- members[inside_grid[members]]
-  if (length(in_group_grid)) {
+  in_group_grid <- baseline_members[
+    baseline_inside_grid[baseline_members]
+  ]
+  score_in_grid <- score_members[inside_grid[score_members]]
+  if (length(score_in_grid)) {
     # joint_counts has one count per Cartesian grid cell within this group.
     joint_counts <- tabulate(
-      linear_bin[in_group_grid],
+      baseline_linear_bin[in_group_grid],
       nbins = prod(grid_dimensions)
     )
-    observed_counts <- joint_counts[linear_bin[in_group_grid]]
+    score_cells <- linear_bin[score_in_grid]
+    observed_counts <- joint_counts[score_cells]
+    smoothed_mass <- (
+      observed_counts +
+        BASELINE_PRIOR_STRENGTH *
+          cell_volumes[score_cells] / sum(cell_volumes)
+    ) / (group_size + BASELINE_PRIOR_STRENGTH)
     if (CDE_UNIT == "density") {
-      baseline_loglik[in_group_grid] <- log(
-        observed_counts / (group_size * cell_volumes[linear_bin[in_group_grid]])
+      baseline_loglik[score_in_grid] <- log(
+        smoothed_mass / cell_volumes[score_cells]
       )
     } else if (CDE_UNIT == "mass") {
-      baseline_loglik[in_group_grid] <- log(observed_counts / group_size)
+      baseline_loglik[score_in_grid] <- log(smoothed_mass)
     } else {
       stop("invalid `CDE_UNIT`: expects 'density' or 'mass'")
     }
   }
 
   for (j in seq_along(feature_names)) {
-    in_range <- members[!is.na(bin_matrix[members, j])]
-    if (length(in_range)) {
+    train_in_range <- baseline_members[
+      !is.na(baseline_bin_matrix[baseline_members, j])
+    ]
+    score_in_range <- score_members[!is.na(bin_matrix[score_members, j])]
+    if (length(score_in_range)) {
       # marginal_counts has one empirical count per bin on feature j's axis.
       marginal_counts <- tabulate(
-        bin_matrix[in_range, j],
+        baseline_bin_matrix[train_in_range, j],
         nbins = grid_dimensions[j]
       )
+      score_bins <- bin_matrix[score_in_range, j]
+      smoothed_mass <- (
+        marginal_counts[score_bins] +
+          BASELINE_PRIOR_STRENGTH *
+            axis_widths[[j]][score_bins] / sum(axis_widths[[j]])
+      ) / (group_size + BASELINE_PRIOR_STRENGTH)
       if (CDE_UNIT == "density") {
-        baseline_marginal_loglik[in_range, j] <- log(
-          marginal_counts[bin_matrix[in_range, j]] /
-            (group_size * axis_widths[[j]][bin_matrix[in_range, j]])
+        baseline_marginal_loglik[score_in_range, j] <- log(
+          smoothed_mass / axis_widths[[j]][score_bins]
         )
       } else if (CDE_UNIT == "mass") {
-        baseline_marginal_loglik[in_range, j] <- log(
-          marginal_counts[bin_matrix[in_range, j]] / group_size
+        baseline_marginal_loglik[score_in_range, j] <- log(
+          smoothed_mass
         )
       } else {
         stop("invalid `CDE_UNIT`: expects 'density' or 'mass'")
@@ -246,6 +352,7 @@ event_data <- valid_data[, data_columns, drop = FALSE]
 multivariate_results <- data.frame(
   data_index = valid_rows,
   event_data,
+  partition = score_partition,
   rfcde_loglik = model_loglik,
   baseline_loglik = baseline_loglik,
   baseline_group_size = baseline_group_size,
@@ -261,6 +368,7 @@ marginal_results <- do.call(rbind, lapply(seq_along(feature_names), function(j) 
   data.frame(
     data_index = valid_rows,
     event_data,
+    partition = score_partition,
     feature = feature_names[j],
     rfcde_loglik = model_marginal_loglik[, j],
     baseline_loglik = baseline_marginal_loglik[, j],
@@ -282,50 +390,76 @@ mean_loglik <- function(values) {
 }
 # Score vectors are aligned event-by-event. Returns one summary row with their
 # means, mean finite paired difference, sample count, and paired-score count.
-summarize_scores <- function(label, feature, model_scores, baseline_scores,
-                             differences) {
+summarize_scores <- function(label, partition, feature, model_scores,
+                             baseline_scores, differences) {
   data.frame(
     comparison = label,
+    partition = partition,
     feature = feature,
     rfcde_average_log_likelihood = mean_loglik(model_scores),
     baseline_average_log_likelihood = mean_loglik(baseline_scores),
     rfcde_minus_baseline = mean_loglik(differences),
     n_samples = length(model_scores),
-    n_finite_paired_differences = sum(is.finite(differences))
+    n_finite_paired_differences = sum(is.finite(differences)),
+    heldout_split_num = split_manifest$heldout_split_num,
+    heldout_split_idx = split_manifest$heldout_split_idx,
+    n_training_rows_used = length(train_indices_used),
+    n_prediction_rows = length(prediction_indices)
   )
 }
 
-summary_table <- rbind(
-  summarize_scores(
-    "multivariate", NA_character_,
-    multivariate_results$rfcde_loglik,
-    multivariate_results$baseline_loglik,
-    multivariate_results$loglik_difference
-  ),
-  do.call(rbind, lapply(feature_names, function(feature_name) {
-    feature_results <- marginal_results[
-      marginal_results$feature == feature_name, , drop = FALSE
-    ]
+summary_table <- do.call(rbind, lapply(c("train", "heldout"), function(partition) {
+  joint_rows <- multivariate_results$partition == partition
+  rbind(
     summarize_scores(
-      "marginal", feature_name,
-      feature_results$rfcde_loglik,
-      feature_results$baseline_loglik,
-      feature_results$loglik_difference
-    )
-  }))
-)
+      "multivariate", partition, NA_character_,
+      multivariate_results$rfcde_loglik[joint_rows],
+      multivariate_results$baseline_loglik[joint_rows],
+      multivariate_results$loglik_difference[joint_rows]
+    ),
+    do.call(rbind, lapply(feature_names, function(feature_name) {
+      feature_rows <- marginal_results$partition == partition &
+        marginal_results$feature == feature_name
+      summarize_scores(
+        "marginal", partition, feature_name,
+        marginal_results$rfcde_loglik[feature_rows],
+        marginal_results$baseline_loglik[feature_rows],
+        marginal_results$loglik_difference[feature_rows]
+      )
+    }))
+  )
+}))
+
+split_suffix <- if (split_manifest$heldout_split_num == 0L) {
+  "all"
+} else {
+  sprintf(
+    "k%d_fold%d",
+    split_manifest$heldout_split_num,
+    split_manifest$heldout_split_idx
+  )
+}
 
 saveRDS(
   multivariate_results,
-  file = file.path(results_dir, "batted_ball_multivariate_loglikelihood_by_event.rds")
+  file = file.path(
+    results_dir,
+    paste0("batted_ball_multivariate_loglikelihood_by_event_", split_suffix, ".rds")
+  )
 )
 saveRDS(
   marginal_results,
-  file = file.path(results_dir, "batted_ball_marginal_loglikelihood_by_event.rds")
+  file = file.path(
+    results_dir,
+    paste0("batted_ball_marginal_loglikelihood_by_event_", split_suffix, ".rds")
+  )
 )
 write.csv(
   summary_table,
-  file = file.path(results_dir, "batted_ball_multivariate_loglikelihood_summary.csv"),
+  file = file.path(
+    results_dir,
+    paste0("batted_ball_multivariate_loglikelihood_summary_", split_suffix, ".csv")
+  ),
   row.names = FALSE
 )
 print(summary_table, row.names = FALSE)
@@ -388,10 +522,18 @@ plot_pitcher_examples <- function(
     stop(sprintf("No valid batted-ball events found for pitcher %s.",
                  pitcher_name))
   }
-  if (length(pitcher_rows) < n_examples) {
-    stop(sprintf(
-      "Pitcher %s has only %d valid events; %d are required.",
-      pitcher_name, length(pitcher_rows), n_examples
+  if (!length(pitcher_rows)) {
+    warning(sprintf(
+      "No prediction-covered events found for pitcher %s; skipping plots.",
+      pitcher_name
+    ))
+    return(character())
+  }
+  n_sample <- min(n_examples, length(pitcher_rows))
+  if (n_sample < n_examples) {
+    warning(sprintf(
+      "Pitcher %s has only %d prediction-covered events; plotting those.",
+      pitcher_name, n_sample
     ))
   }
 
@@ -401,7 +543,7 @@ plot_pitcher_examples <- function(
     stop("Could not create the examples_viz output directory.")
   }
 
-  sampled_rows <- sample(pitcher_rows, size = n_examples) # sampled indices into valid_data.
+  sampled_rows <- sample(pitcher_rows, size = n_sample) # sampled indices into valid_data.
   lapply(sampled_rows, function(sample_row) {
     # Get normalized probability mass for every joint grid cell.
     model_values <- eval_cde_prob(
@@ -411,8 +553,19 @@ plot_pitcher_examples <- function(
       cde_unit = "mass",
       normalizing_mass = model_mass[sample_row]
     )
+    baseline_match <- rep(TRUE, nrow(baseline_data))
+    for (column in required_columns) {
+      baseline_match <- baseline_match &
+        as.character(baseline_data[[column]]) ==
+        as.character(valid_data[[column]][sample_row])
+    }
+    baseline_plot_rows <- which(baseline_match)
+    if (!length(baseline_plot_rows)) {
+      warning("No effective training baseline rows match this event; skipping it.")
+      return(character())
+    }
     group_counts <- tabulate(
-      linear_bin[pitcher_rows],
+      baseline_linear_bin[baseline_plot_rows],
       nbins = nrow(grid)
     )
 
@@ -432,13 +585,13 @@ plot_pitcher_examples <- function(
     # marginal_plot_data has two rows per axis grid point (one per estimate).
     marginal_plot_data <- do.call(rbind, lapply(seq_along(feature_names), function(j) {
       baseline_counts <- tabulate(
-        bin_matrix[pitcher_rows, j],
+        baseline_bin_matrix[baseline_plot_rows, j],
         nbins = grid_dimensions[j]
       )
       baseline_marginal_values <- if (cde_unit == "density") {
-        baseline_counts / (length(pitcher_rows) * axis_widths[[j]])
+        baseline_counts / (length(baseline_plot_rows) * axis_widths[[j]])
       } else {
-        baseline_counts / length(pitcher_rows)
+        baseline_counts / length(baseline_plot_rows)
       }
       n_axis_points <- grid_dimensions[j]
       data.frame(
@@ -522,9 +675,9 @@ plot_pitcher_examples <- function(
       }
       pair_plot_data$baseline_value <- if (cde_unit == "density") {
         as.vector(pair_baseline_counts) /
-          (length(pitcher_rows) * pair_cell_area)
+          (length(baseline_plot_rows) * pair_cell_area)
       } else {
-        as.vector(pair_baseline_counts) / length(pitcher_rows)
+        as.vector(pair_baseline_counts) / length(baseline_plot_rows)
       }
       pair_plot_data$cell_width <- axis_widths[[pair[1L]]][
         match(pair_plot_data[[1L]], grid_axes[[pair[1L]]])

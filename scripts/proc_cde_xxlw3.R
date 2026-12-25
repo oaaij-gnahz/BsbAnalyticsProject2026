@@ -1,10 +1,9 @@
 source("R/xlw3.R")
 
 # identifier for xLW3 model result
-xlw3_proc_idstr <- "xgb20261119"
+xlw3_proc_idstr <- "xgb20261222"
 rfcde_results_dir <- "output/rfcde_mvpy20261204_9to3"
 xlw3_model_path <- sprintf("output/xlw3/xlw3_model_xgb_%s.rds", xlw3_proc_idstr)
-xlw3_preds_path <- sprintf("output/xlw3/battedball_with_xlw3_%s.rds", xlw3_proc_idstr)
 include_iqr <- FALSE
 distribution_y_axis <- "count"
 smooth_distributions <- FALSE
@@ -144,14 +143,6 @@ estimate_xxlw3 <- function(
   result
 }
 
-event_key <- function(data, key_columns) {
-  if (!all(key_columns %in% names(data)) ||
-      anyNA(data[, key_columns, drop = FALSE])) {
-    stop("Event data must contain complete event-key columns.")
-  }
-  do.call(paste, c(lapply(data[, key_columns, drop = FALSE], as.character), sep = "\r"))
-}
-
 load_required_rds <- function(path) {
   if (!file.exists(path)) {
     stop(sprintf("Required input file does not exist: %s", path))
@@ -159,9 +150,8 @@ load_required_rds <- function(path) {
   readRDS(path)
 }
 
-cat("Loading XLW3 model and preds...\n")
+cat("Loading XLW3 model...\n")
 xlw3_model <- load_required_rds(xlw3_model_path)
-xlw3_data <- load_required_rds(xlw3_preds_path)
 
 response_features <- trimws(unlist(strsplit(
   paste(readLines(file.path(rfcde_results_dir, "response_features.txt")),
@@ -213,17 +203,7 @@ if (!identical(dim(grid_bat), dim(as.matrix(expected_grid))) ||
   stop("The tri-variate prediction grid ordering must match expand.grid ordering.")
 }
 
-key_columns <- c("game_id", "event_index")
 model_data <- cde_data[prediction_rows, , drop = FALSE]
-cde_keys <- event_key(model_data, key_columns)
-xlw3_keys <- event_key(xlw3_data, key_columns)
-if (anyDuplicated(cde_keys) || anyDuplicated(xlw3_keys)) {
-  stop("Event keys must be unique in the RFCDE and xLW3 input data.")
-}
-xlw3_rows <- match(cde_keys, xlw3_keys)
-if (anyNA(xlw3_rows)) {
-  stop("Every tri-variate CDE event must have matching xLW3 data.")
-}
 
 cat("Estimating xxLW3 from pitch trajectories...\n")
 estimates <- estimate_xxlw3(
@@ -232,7 +212,7 @@ estimates <- estimate_xxlw3(
   xlw3_model = xlw3_model,
   include_iqr = include_iqr
 )
-model_data$xlw3 <- xlw3_data$xlw3[xlw3_rows]
+model_data$xlw3 <- predict_xlw3(model_data, xlw3_model)
 battedball_xxlw3 <- dplyr::bind_cols(model_data, estimates) |>
   dplyr::mutate(
     residual_xxlw3 = .data$xlw3 - .data$xxlw3,
@@ -347,7 +327,7 @@ pitcher_pitch_xxlw3 |>
   dplyr::filter(n_batted_balls >= 40) |>
   dplyr::arrange(avg_residual_xxlw3) |>
   dplyr::select(name_full, pitch_type, n_batted_balls, avg_xxlw3, avg_residual_xxlw3) |>
-  head(5)
+  head(5) |> cat()
 
 
 

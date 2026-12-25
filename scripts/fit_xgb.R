@@ -1,62 +1,31 @@
 ###
-## TODO this script:
-# estimate xLW3 with XGBoost (call R/xlw3.R) [TODO cross validation and hparam tuning]
+## Fit pitch-to-batted-ball models and analyze grouped predictions.
 # estimate batted ball trajectory from pitch tracking data with XGBoost
 # bucket by pitcher and pitch type, and inspect the distribution in batted ball preds and corresponding xLW3 preds
 #%% load data -----------
 source("R/data_loader.R")
 source("R/utils.R")
-source("R/xlw3.R")
-REDO <- FALSE
+REDO <- TRUE
 # remove.packages("RFCDE")
 # devtools::load_all("~/R/my_external_libs/RFCDE/r")
 # require("RFCDE")
 data_dir_statsapi <- "./data"
 data_dir_baseballsavant <- "./data"
-image_path <- "output/workspace_trackmanTo3_xgb.RData"
-proc_idstr <- "xgb20261119"
+proc_idstr <- "xgb20261222"
 years <- list(2026)
-load(file="output/processed_data20261118.RData")
-
-#%% fit xLW3
-linear_weight <- read.csv("data/linear_weight.csv")
-data_agg_battedball_with_lw <- lookup_linearweight(data_agg_battedball, linear_weight)
+data_with_xlw3 <- readRDS(sprintf(
+  "output/battedball_with_xlw3_%s.rds", proc_idstr
+))
 xgb_hparams <- list(
   max_depth = 5,
   min_child_weight = 15,
   learning_rate = 0.1
 )
-xlw3_model_path <- sprintf("output/xlw3_model_xgb_%s.rds", proc_idstr)
-data_with_xlw3_path <- sprintf("output/battedball_with_xlw3_%s.rds", proc_idstr)
-if (!REDO && file.exists(xlw3_model_path)) {
-  xlw3_model <- readRDS(xlw3_model_path)
-} else {
-  print("Estimating XLW3")
-  ts <- Sys.time()
-  xlw3_model <- fit_xlw3(data_agg_battedball_with_lw, xgb_hparams)
-  print(sprintf("XGBoost for XLW3 fitted in %.2f secs\n",
-    as.numeric(difftime(Sys.time(), ts, unit = "secs"))
-  ))
-  saveRDS(xlw3_model, file = xlw3_model_path)
-}
-
-if (!REDO && file.exists(data_with_xlw3_path)) {
-  data_with_xlw3 <- readRDS(data_with_xlw3_path)
-} else {
-  xlw3_preds <- predict_xlw3(data_agg_battedball_with_lw, xlw3_model)
-  data_with_xlw3 <- data_agg_battedball_with_lw |>
-    dplyr::mutate(xlw3 = xlw3_preds)
-  saveRDS(data_with_xlw3, file = data_with_xlw3_path)
-}
-
-cat("xLW3 RMSE:", sqrt(mean((data_with_xlw3$linear_weight - data_with_xlw3$xlw3)^2)), "\n")
-cat("xLW3 mean signed error:", mean((data_with_xlw3$linear_weight - data_with_xlw3$xlw3)), "\n")
-cat("xLW3 mean abs error:", mean(abs(data_with_xlw3$linear_weight - data_with_xlw3$xlw3)), "\n")
 
 #%% prepare pitch tracking and output data for XGB
 input_feature_names <- c(
   "plate_x", "plate_z", "release_speed", "induced_vert_break",
-  "horz_break", "release_pos_x", "release_pos_z", "plate_time"
+  "horz_break", "release_pos_x", "release_pos_z", "plate_time", "extension"
 )
 output_feature_names <- c("launch_speed", "launch_angle", "spray_angle")
 feature_names <- c(input_feature_names, output_feature_names)
@@ -79,7 +48,7 @@ if (!REDO && file.exists(model_data_with_preds_path)) {
     dplyr::select(dplyr::all_of(output_feature_names)) |>
     as.matrix()
   print(sprintf("[INFO] %d/%d qualifying batted ball events has non-NA feature values",
-    nrow(model_data), nrow(data_agg_battedball)))
+    nrow(model_data), nrow(data_with_xlw3)))
   cat("Input feature size:", nrow(features_in), ncol(features_in), "\n")
   cat("Output feature size:", nrow(features_out), ncol(features_out), "\n")
 }

@@ -8,7 +8,7 @@ from typing import Any, Optional, Tuple
 import numpy as np
 import rfcde
 
-N_JOBS = 4
+N_JOBS = 12
 DEBUG_SIZE = None
 _prediction_state: Optional[Tuple[Any, np.ndarray, np.ndarray, Any, str]] = None
 
