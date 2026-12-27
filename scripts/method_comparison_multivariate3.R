@@ -1,6 +1,6 @@
 source("R/cde_proc.R")
 
-results_dir <- "output/rfcde_mvpy20261222_full"
+results_dir <- "output/rfcde_mvpy20261222_fullbigger"
 # required_columns <- c("pitcher_id")
 required_columns <- c("pitcher_id", "pitch_type") # defines how baselines are grouped
 plot_metadata_columns <- c(
@@ -154,6 +154,19 @@ for (j in seq_along(grid_dimensions)) {
 # selected held-out partition.
 response_matrix <- as.matrix(data[, feature_names, drop = FALSE])
 finite_response <- rowSums(!is.finite(response_matrix)) == 0L
+out_of_grid_by_feature <- matrix(
+  FALSE,
+  nrow = nrow(data),
+  ncol = length(feature_names),
+  dimnames = list(NULL, feature_names)
+)
+for (j in seq_along(feature_names)) {
+  values <- response_matrix[, j]
+  out_of_grid_by_feature[, j] <- is.finite(values) & (
+    values < grid_edges[[j]][1L] |
+      values > grid_edges[[j]][length(grid_edges[[j]])]
+  )
+}
 complete_groups <- stats::complete.cases(data[, required_columns, drop = FALSE])
 score_candidates <- sort(unique(c(
   intersect(prediction_indices, train_indices_used),
@@ -388,6 +401,10 @@ marginal_results$loglik_difference <- ifelse(
 mean_loglik <- function(values) {
   if (all(is.na(values))) NA_real_ else mean(values, na.rm = TRUE)
 }
+mean_finite_loglik <- function(values) {
+  finite_values <- values[is.finite(values)]
+  if (!length(finite_values)) NA_real_ else mean(finite_values)
+}
 # Score vectors are aligned event-by-event. Returns one summary row with their
 # means, mean finite paired difference, sample count, and paired-score count.
 summarize_scores <- function(label, partition, feature, model_scores,
@@ -398,6 +415,8 @@ summarize_scores <- function(label, partition, feature, model_scores,
     feature = feature,
     rfcde_average_log_likelihood = mean_loglik(model_scores),
     baseline_average_log_likelihood = mean_loglik(baseline_scores),
+    baseline_average_log_likelihood_finite =
+      mean_finite_loglik(baseline_scores),
     rfcde_minus_baseline = mean_loglik(differences),
     n_samples = length(model_scores),
     n_finite_paired_differences = sum(is.finite(differences)),
@@ -440,6 +459,64 @@ split_suffix <- if (split_manifest$heldout_split_num == 0L) {
   )
 }
 
+summarize_out_of_grid <- function(partition, feature, partition_rows,
+                                  valid_response, out_of_grid) {
+  n_scored <- sum(valid_response)
+  n_out_of_grid <- sum(out_of_grid)
+  data.frame(
+    partition = partition,
+    feature = feature,
+    n_partition_rows = if (partition == "train") {
+      length(train_indices_used)
+    } else {
+      length(heldout_indices)
+    },
+    n_prediction_rows = length(partition_rows),
+    n_scored = n_scored,
+    n_out_of_grid = n_out_of_grid,
+    out_of_grid_rate = if (n_scored > 0L) {
+      n_out_of_grid / n_scored
+    } else {
+      NA_real_
+    },
+    heldout_split_num = split_manifest$heldout_split_num,
+    heldout_split_idx = split_manifest$heldout_split_idx
+  )
+}
+
+out_of_grid_summary <- do.call(rbind, lapply(c("train", "heldout"), function(partition) {
+  partition_rows <- if (partition == "train") {
+    intersect(prediction_indices, train_indices_used)
+  } else {
+    intersect(prediction_indices, heldout_indices)
+  }
+  per_feature <- lapply(seq_along(feature_names), function(j) {
+    feature_values <- response_matrix[partition_rows, j]
+    valid_response <- is.finite(feature_values)
+    summarize_out_of_grid(
+      partition,
+      feature_names[j],
+      partition_rows,
+      valid_response,
+      out_of_grid_by_feature[partition_rows, j]
+    )
+  })
+  joint_valid <- finite_response[partition_rows]
+  joint_out_of_grid <- rowSums(
+    out_of_grid_by_feature[partition_rows, , drop = FALSE]
+  ) > 0L
+  rbind(
+    do.call(rbind, per_feature),
+    summarize_out_of_grid(
+      partition,
+      "any_response_feature",
+      partition_rows,
+      joint_valid,
+      joint_out_of_grid
+    )
+  )
+}))
+
 saveRDS(
   multivariate_results,
   file = file.path(
@@ -459,6 +536,14 @@ write.csv(
   file = file.path(
     results_dir,
     paste0("batted_ball_multivariate_loglikelihood_summary_", split_suffix, ".csv")
+  ),
+  row.names = FALSE
+)
+write.csv(
+  out_of_grid_summary,
+  file = file.path(
+    results_dir,
+    paste0("batted_ball_out_of_grid_rates_", split_suffix, ".csv")
   ),
   row.names = FALSE
 )
@@ -839,27 +924,27 @@ plot_pitcher_examples <- function(
   })
 }
 
-years = c(2026)
-source("R/data_loader.R")
-player <- get_players(years, "./data")
-player_name <- player |>
-  dplyr::select(player_id, name_full)
-plot_pitcher_examples(
-  "Bailey Ober", player_name, pitch_type = "CH", viz_subdir = "example2_viz_Ober_CH", cde_unit = CDE_UNIT
-  )
-plot_pitcher_examples(
-  "Bailey Ober", player_name, pitch_type = "FF", viz_subdir = "example2_viz_Ober_FF", cde_unit = CDE_UNIT
-  )
-plot_pitcher_examples(
-  "Bailey Ober", player_name, pitch_type = "ST", viz_subdir = "example2_viz_Ober_ST", cde_unit = CDE_UNIT
-  )
-# Cristopher Sánchez
+# years = c(2026)
+# source("R/data_loader.R")
+# player <- get_players(years, "./data")
+# player_name <- player |>
+#   dplyr::select(player_id, name_full)
 # plot_pitcher_examples(
-#   "Cristopher Sánchez", player_name, pitch_type = "FF", viz_subdir = "example2_viz_Sanchez_FF", cde_unit = CDE_UNIT
+#   "Bailey Ober", player_name, pitch_type = "CH", viz_subdir = "example2_viz_Ober_CH", cde_unit = CDE_UNIT
 #   )
-plot_pitcher_examples(
-  "Cristopher Sánchez", player_name, pitch_type = "SI", viz_subdir = "example2_viz_Sanchez_SI", cde_unit = CDE_UNIT
-  )
-plot_pitcher_examples(
-  "Cristopher Sánchez", player_name, pitch_type = "CH", viz_subdir = "example2_viz_Sanchez_CH", cde_unit = CDE_UNIT
-  )
+# plot_pitcher_examples(
+#   "Bailey Ober", player_name, pitch_type = "FF", viz_subdir = "example2_viz_Ober_FF", cde_unit = CDE_UNIT
+#   )
+# plot_pitcher_examples(
+#   "Bailey Ober", player_name, pitch_type = "ST", viz_subdir = "example2_viz_Ober_ST", cde_unit = CDE_UNIT
+#   )
+# ###Cristopher Sánchez
+# #plot_pitcher_examples(
+# #  "Cristopher Sánchez", player_name, pitch_type = "FF", viz_subdir = "example2_viz_Sanchez_FF", cde_unit = CDE_UNIT
+# #  )
+# plot_pitcher_examples(
+#   "Cristopher Sánchez", player_name, pitch_type = "SI", viz_subdir = "example2_viz_Sanchez_SI", cde_unit = CDE_UNIT
+#   )
+# plot_pitcher_examples(
+#   "Cristopher Sánchez", player_name, pitch_type = "CH", viz_subdir = "example2_viz_Sanchez_CH", cde_unit = CDE_UNIT
+#   )
