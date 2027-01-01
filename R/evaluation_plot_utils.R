@@ -6,15 +6,21 @@
 #' @param player_name Data frame with unique `player_id` and `name_full` columns.
 #' @param plot_context Named list containing the evaluation data, grids, predictions, baseline bins, plot metadata columns, output directory, and default CDE unit.
 #' @param pitch_type Optional character scalar restricting events to one pitch type.
+#' @param bat_side Optional character scalar restricting events to `"L"` or `"R"`.
+#' @param event_keys Optional data frame with `game_id` and `event_index` columns selecting exact events in order.
+#' @param seed Optional integer seed used when randomly sampling events.
 #' @param viz_subdir Character scalar output subdirectory relative to the context's results directory.
 #' @param cde_unit Character scalar, either `"density"` or `"mass"`; defaults to the context's CDE unit.
 #' @param n_examples Positive integer maximum number of events to plot.
 #' @return A list of character vectors containing the PNG paths created for each sampled event.
 plot_pitcher_examples <- function(
     pitcher_name,
-    player_name,
-    plot_context,
+    player_name = NULL,
+    plot_context = NULL,
     pitch_type = NULL,
+    bat_side = NULL,
+    event_keys = NULL,
+    seed = NULL,
     viz_subdir = "examples_viz",
     cde_unit = NULL,
     n_examples = 10L
@@ -29,6 +35,13 @@ plot_pitcher_examples <- function(
   if (!is.list(plot_context) ||
       !all(context_fields %in% names(plot_context))) {
     stop("plot_context must provide all required evaluation and plotting fields.")
+  }
+  if (is.null(player_name)) {
+    player_name <- plot_context$player_name
+  }
+  if (!is.data.frame(player_name) ||
+      !all(c("player_id", "name_full") %in% names(player_name))) {
+    stop("player_name must contain player_id and name_full columns, or plot_context must provide player_name.")
   }
   results_dir <- plot_context$results_dir
   required_columns <- plot_context$required_columns
@@ -59,10 +72,6 @@ plot_pitcher_examples <- function(
       !cde_unit %in% c("density", "mass")) {
     stop("cde_unit must be either 'density' or 'mass'.")
   }
-  if (!is.data.frame(player_name) ||
-      !all(c("player_id", "name_full") %in% names(player_name))) {
-    stop("player_name must contain player_id and name_full columns.")
-  }
   if (anyDuplicated(as.character(player_name$player_id))) {
     stop("player_name must contain at most one row per player_id.")
   }
@@ -79,33 +88,33 @@ plot_pitcher_examples <- function(
     ))
   }
   pitcher_id <- player_name$player_id[pitcher_matches]
-  if (is.null(pitch_type)) {
-    pitcher_rows <- which(
-      as.character(valid_data$pitcher_id) == as.character(pitcher_id)
-    )
-  } else {
-    pitcher_rows <- which(
-      (as.character(valid_data$pitcher_id) == as.character(pitcher_id)) &
-      (as.character(valid_data$pitch_type) == as.character(pitch_type))
-    )
+  if (!is.null(bat_side) &&
+      (length(bat_side) != 1L || is.na(bat_side) ||
+       !bat_side %in% c("L", "R"))) {
+    stop("bat_side must be NULL, 'L', or 'R'.")
   }
-
-  if (!length(pitcher_rows)) {
-    stop(sprintf("No valid batted-ball events found for pitcher %s.",
-                 pitcher_name))
+  if (!is.null(bat_side) && !"bat_side" %in% names(valid_data)) {
+    stop("valid_data must include bat_side when bat_side filtering is requested.")
   }
-  if (!length(pitcher_rows)) {
-    warning(sprintf(
-      "No prediction-covered events found for pitcher %s; skipping plots.",
+  candidate_rows <- which(
+    as.character(valid_data$pitcher_id) == as.character(pitcher_id)
+  )
+  if (!is.null(pitch_type)) {
+    candidate_rows <- candidate_rows[
+      as.character(valid_data$pitch_type[candidate_rows]) ==
+        as.character(pitch_type)
+    ]
+  }
+  if (!is.null(bat_side)) {
+    candidate_rows <- candidate_rows[
+      as.character(valid_data$bat_side[candidate_rows]) ==
+        as.character(bat_side)
+    ]
+  }
+  if (!length(candidate_rows)) {
+    stop(sprintf(
+      "No valid batted-ball events found for pitcher %s with the requested filters.",
       pitcher_name
-    ))
-    return(character())
-  }
-  n_sample <- min(n_examples, length(pitcher_rows))
-  if (n_sample < n_examples) {
-    warning(sprintf(
-      "Pitcher %s has only %d prediction-covered events; plotting those.",
-      pitcher_name, n_sample
     ))
   }
 
@@ -115,7 +124,70 @@ plot_pitcher_examples <- function(
     stop("Could not create the examples_viz output directory.")
   }
 
-  sampled_rows <- sample(pitcher_rows, size = n_sample) # sampled indices into valid_data.
+  if (!is.null(event_keys)) {
+    if (!is.data.frame(event_keys) ||
+        !all(c("game_id", "event_index") %in% names(event_keys))) {
+      stop("event_keys must be a data frame containing game_id and event_index.")
+    }
+    if (!nrow(event_keys)) {
+      stop("event_keys must contain at least one event.")
+    }
+    if (anyNA(event_keys$game_id) || anyNA(event_keys$event_index)) {
+      stop("event_keys cannot contain missing game_id or event_index values.")
+    }
+    if (!all(c("game_id", "event_index") %in% names(valid_data))) {
+      stop("valid_data must include game_id and event_index for explicit event selection.")
+    }
+    requested_key <- paste(
+      as.character(event_keys$game_id),
+      as.character(event_keys$event_index),
+      sep = "\034"
+    )
+    if (anyDuplicated(requested_key)) {
+      stop("event_keys must contain unique game_id + event_index combinations.")
+    }
+    valid_key <- paste(
+      as.character(valid_data$game_id),
+      as.character(valid_data$event_index),
+      sep = "\034"
+    )
+    if (anyDuplicated(valid_key)) {
+      stop("valid_data contains duplicate game_id + event_index combinations.")
+    }
+    selected_rows <- match(requested_key, valid_key)
+    missing_keys <- is.na(selected_rows)
+    if (any(missing_keys)) {
+      stop(sprintf(
+        "event_keys contains %d event(s) absent from valid_data.",
+        sum(missing_keys)
+      ))
+    }
+    selected_rows <- selected_rows[selected_rows %in% candidate_rows]
+    if (length(selected_rows) != nrow(event_keys)) {
+      stop("One or more event_keys do not match the requested pitcher, pitch type, and batter-handedness filters.")
+    }
+    sampled_rows <- selected_rows
+  } else {
+    if (length(n_examples) != 1L || is.na(n_examples) ||
+        !is.finite(n_examples) || n_examples < 1L ||
+        n_examples != as.integer(n_examples)) {
+      stop("n_examples must be a positive integer.")
+    }
+    if (!is.null(seed) &&
+        (length(seed) != 1L || is.na(seed) ||
+         !is.finite(seed) || seed != as.integer(seed))) {
+      stop("seed must be NULL or a finite integer.")
+    }
+    n_sample <- min(as.integer(n_examples), length(candidate_rows))
+    if (n_sample < n_examples) {
+      warning(sprintf(
+        "Pitcher %s has only %d prediction-covered events; plotting those.",
+        pitcher_name, n_sample
+      ))
+    }
+    if (!is.null(seed)) set.seed(as.integer(seed))
+    sampled_rows <- sample(candidate_rows, size = n_sample)
+  }
   lapply(sampled_rows, function(sample_row) {
     # Get normalized probability mass for every joint grid cell.
     model_values <- eval_cde_prob(

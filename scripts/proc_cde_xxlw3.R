@@ -1,8 +1,11 @@
 source("R/xlw3.R")
+source("R/xxlw3_utils.R")
+source("R/evaluation_utils.R")
+source("R/data_loader.R")
 
 # identifier for xLW3 model result
 xlw3_proc_idstr <- "xgb20261222"
-rfcde_results_dir <- "output/rfcde_mvpy20261204_9to3"
+rfcde_results_dir <- "output/rfcde_mvpy20261222_fullbigger"
 xlw3_model_path <- sprintf("output/xlw3/xlw3_model_xgb_%s.rds", xlw3_proc_idstr)
 include_iqr <- FALSE
 distribution_y_axis <- "count"
@@ -16,132 +19,6 @@ pitch_family_colors <- c(
   "Breaking ball" = "#0072B2",
   "Other" = "#7F7F7F"
 )
-
-grid_axis_weights <- function(axis) {
-  # Given `axis` (1d array of bin center points), calculate the weight of each bin
-  # Return as the same shape as the input
-  axis <- sort(unique(as.numeric(axis)))
-  if (length(axis) < 2L || any(!is.finite(axis))) {
-    stop("Each grid axis must have at least two finite values.")
-  }
-  spacing <- diff(axis)
-  if (any(spacing <= 0)) {
-    stop("Grid axes must be strictly increasing.")
-  }
-  c(
-    spacing[1L] / 2,
-    (spacing[-1L] + spacing[-length(spacing)]) / 2,
-    spacing[length(spacing)] / 2
-  )
-}
-
-normalize_cde_rows <- function(cde, cell_volumes, label) {
-  # Given conditional density estimates and the cell volumes, calculate
-  # Normalized probability (so for each sample, prob estimates at all points sum up to 1)
-  # Input:
-  # `cde` - (n_rows, n_points) matrix
-  # `cell_volumes`` - (n_points) matrix
-  # Output: (n_rows, n_points) matrix showing probability mass
-  cde <- as.matrix(cde)
-  if (!is.numeric(cde) || ncol(cde) != length(cell_volumes) ||
-      any(!is.finite(cde)) || any(cde < 0)) {
-    stop(sprintf("%s CDE must be finite, non-negative, and match its grid.", label))
-  }
-  weighted_cde <- sweep(cde, 2L, cell_volumes, `*`)
-  row_mass <- rowSums(weighted_cde)
-  if (any(!is.finite(row_mass)) || any(row_mass <= 0)) {
-    stop(sprintf("Every %s CDE row must have positive finite integrated mass.", label))
-  }
-  sweep(weighted_cde, 1L, row_mass, `/`)
-}
-
-# Integrates the xLW3 model over CDEs of batted ball features.
-# cde_bat : (n_samples, n_gridpoints)
-# grid_bat : (n_gridpoints, 3)
-estimate_xxlw3 <- function(
-    cde_bat, grid_bat, xlw3_model,
-    include_iqr = FALSE
-) {
-  if (!is.logical(include_iqr) || length(include_iqr) != 1L ||
-      is.na(include_iqr)) {
-    stop("include_iqr must be a single TRUE or FALSE value.")
-  }
-  cde_bat<- as.matrix(cde_bat)
-  grid_bat <- as.matrix(grid_bat)
-  
-
-  if (!is.numeric(grid_bat) || ncol(grid_bat) != 3L ||
-      nrow(grid_bat) < 2L || any(!is.finite(grid_bat))) {
-    stop("grid_bat must be a finite 3-column launch-speed/angle/spray grid.")
-  }
-
-  bat_axes <- lapply(seq_len(3L), function(j) {
-    sort(unique(grid_bat[, j]))
-  }) # list of 3 1d arrays of grid points
-  n_gridpoints <- prod(lengths(bat_axes))
-  if (ncol(cde_bat) != n_gridpoints ||
-      n_gridpoints != nrow(grid_bat)) {
-    stop("CDE prediction columns must align with their compact grid axes.")
-  }
-  bat_grid <- expand.grid(
-    launch_speed = bat_axes[[1L]],
-    launch_angle = bat_axes[[2L]],
-    spray_angle = bat_axes[[3L]],
-    KEEP.OUT.ATTRS = FALSE
-  )
-
-  # cell_volumes <- as.vector(
-  #   outer(
-  #     grid_axis_weights(launch_axes[[1L]]),
-  #     grid_axis_weights(launch_axes[[2L]]),
-  #   )
-  # )
-  cell_volumes <- as.vector(Reduce(
-    outer, lapply(bat_axes, grid_axis_weights)
-  ))
-  bat_probs <- normalize_cde_rows(
-    cde_bat,
-    cell_volumes,
-    "tri-variate"
-  ) # (n_samples, n_gridpoints)
-  grid_features <- as.matrix(bat_grid)
-  colnames(grid_features) <- c("launch_speed", "launch_angle", "spray_angle")
-  # xlw3_grid is (n_gridpoints, ) vector indicating the xLW3 at each point of 
-  # batted ball grid
-  xlw3_grid <- as.numeric(stats::predict(xlw3_model, newdata = grid_features))
-  if (length(xlw3_grid) != nrow(grid_features) ||
-      any(!is.finite(xlw3_grid))) {
-    stop("The xLW3 model must return one finite prediction per 3D grid point.")
-  }
-
-  xxlw3 <- (bat_probs %*% xlw3_grid) # (n_samples, ) vector
-  result <- data.frame(xxlw3 = xxlw3)
-
-  if (include_iqr) {
-    grid_order <- order(xlw3_grid)
-    sorted_xlw3 <- xlw3_grid[grid_order]
-    quantile_at <- function(bat_probs_1sample, probability) {
-      # bat_probs_1sample is (n_gridpoints, ) PMF
-      joint_mass <- as.vector(bat_probs_1sample)[grid_order]
-      positive_mass <- which(joint_mass > 0)
-      cumulative_mass <- cumsum(joint_mass)[positive_mass]
-      stats::approx(
-        x = c(0, cumulative_mass),
-        y = c(sorted_xlw3[positive_mass[1L]], sorted_xlw3[positive_mass]),
-        xout = probability,
-        ties = "ordered"
-      )$y
-    }
-    result$q25 <- vapply(seq_len(nrow(bat_probs)), function(i) {
-      quantile_at(bat_probs[i, ], 0.25)
-    }, numeric(1))
-    result$q75 <- vapply(seq_len(nrow(bat_probs)), function(i) {
-      quantile_at(bat_probs[i, ], 0.75)
-    }, numeric(1))
-  }
-
-  result
-}
 
 load_required_rds <- function(path) {
   if (!file.exists(path)) {
@@ -228,25 +105,24 @@ battedball_xxlw3 <- dplyr::bind_cols(model_data, estimates) |>
     )
   )
 
-battedball_valid_rows <- with(
-  battedball_xxlw3,
-  is.finite(xxlw3) & is.finite(xlw3)
+cat("Calculating batted-ball-level model performance metrics")
+event_metrics <- regression_metrics(
+  truth = battedball_xxlw3$xlw3,
+  prediction = battedball_xxlw3$xxlw3
 )
-n_battedballs_for_r_squared <- sum(battedball_valid_rows)
-battedball_r_squared_xxlw3_xlw3 <- if (n_battedballs_for_r_squared >= 2L) {
-  stats::cor(
-    battedball_xxlw3$xxlw3[battedball_valid_rows],
-    battedball_xxlw3$xlw3[battedball_valid_rows]
-  )^2
-} else {
-  NA_real_
-}
+
 cat(sprintf(
-  "Batted-ball-level R-squared (Pearson r^2) between xxLW3 and xLW3: %.4f (n=%d)\n",
-  battedball_r_squared_xxlw3_xlw3,
-  n_battedballs_for_r_squared
+  paste0(
+    "Batted-ball-level metrics (xxLW3 vs xLW3): R-squared %.4f, ",
+    "Pearson's R %.4f, RMSE %.4f (n=%d)\n"
+  ),
+  event_metrics$r_squared,
+  event_metrics$pearson_r,
+  event_metrics$rmse,
+  event_metrics$n_events
 ))
 
+cat("Summarizing pitcher/pitch type...\n")
 pitcher_pitch_xxlw3 <- battedball_xxlw3 |>
   dplyr::group_by(.data$pitcher_id, .data$pitch_type) |>
   dplyr::summarise(
@@ -265,28 +141,28 @@ pitcher_pitch_xxlw3 <- battedball_xxlw3 |>
     avg_xlw3 = .data$avg_xxlw3 + .data$avg_residual_xxlw3
   )
 
-pitcher_pitch_valid_rows <- with(
-  pitcher_pitch_xxlw3,
-  is.finite(avg_xxlw3) & is.finite(avg_xlw3)
+cat("Loading player names")
+years = c(2026)
+player <- get_players(years, "./data")
+player_name <- player |>
+  dplyr::select(player_id, name_full)
+
+pitcher_pitch_xxlw3 <- pitcher_pitch_xxlw3 |>
+  dplyr::left_join(player_name, by = dplyr::join_by(pitcher_id == player_id))
+
+pitcher_pitch_metrics <- regression_metrics(
+  truth = pitcher_pitch_xxlw3$avg_xlw3,
+  prediction = pitcher_pitch_xxlw3$avg_xxlw3
 )
-n_pitcher_pitch_types_for_r_squared <- sum(pitcher_pitch_valid_rows)
-pitcher_pitch_r_squared_xxlw3_xlw3 <- if (
-  n_pitcher_pitch_types_for_r_squared >= 2L
-) {
-  stats::cor(
-    pitcher_pitch_xxlw3$avg_xxlw3[pitcher_pitch_valid_rows],
-    pitcher_pitch_xxlw3$avg_xlw3[pitcher_pitch_valid_rows]
-  )^2
-} else {
-  NA_real_
-}
 cat(sprintf(
   paste0(
-    "Pitcher-pitch-type-level R-squared (Pearson r^2) between ",
-    "avg xxLW3 and avg xLW3: %.4f (n=%d)\n"
+    "Pitcher-pitch-type-level metrics (avg xxLW3 vs avg xLW3): ",
+    "R-squared %.4f, Pearson's R %.4f, RMSE %.4f (n=%d)\n"
   ),
-  pitcher_pitch_r_squared_xxlw3_xlw3,
-  n_pitcher_pitch_types_for_r_squared
+  pitcher_pitch_metrics$r_squared,
+  pitcher_pitch_metrics$pearson_r,
+  pitcher_pitch_metrics$rmse,
+  pitcher_pitch_metrics$n_events
 ))
 
 cat("Saving play-level results...\n")
@@ -304,31 +180,6 @@ saveRDS(
     sprintf("pitcher_pitch_xxlw3_%s.rds", xlw3_proc_idstr)
   )
 )
-
-cat("Summarizing pitcher/pitch type...\n")
-source("R/data_loader.R")
-years = c(2026)
-player <- get_players(years, "./data")
-player_name <- player |>
-  dplyr::select(player_id, name_full)
-pitcher_pitch_xxlw3 <- pitcher_pitch_xxlw3 |>
-  dplyr::left_join(player_name, by = dplyr::join_by(pitcher_id == player_id))
-
-cat("Pitches/pitch types with weakest expected contact (xxlw3)\n")
-pitcher_pitch_xxlw3 |>
-  dplyr::filter(n_batted_balls >= 40) |>
-  dplyr::arrange(avg_xxlw3) |>
-  dplyr::select(name_full, pitch_type, n_batted_balls, avg_xxlw3, avg_residual_xxlw3) |>
-  head(5)
-
-
-cat("Pitches/pitch types that outperforms their xxlw3 most\n")
-pitcher_pitch_xxlw3 |>
-  dplyr::filter(n_batted_balls >= 40) |>
-  dplyr::arrange(avg_residual_xxlw3) |>
-  dplyr::select(name_full, pitch_type, n_batted_balls, avg_xxlw3, avg_residual_xxlw3) |>
-  head(5) |> cat()
-
 
 
 plot_scatters <- function(
@@ -523,3 +374,169 @@ ggplot2::ggsave(
   units = "in",
   dpi = 300
 )
+
+# Look at ranks
+pitcher_pitch_xxlw3_with_ranks <- pitcher_pitch_xxlw3 |>
+  dplyr::mutate(
+    rank_xlw3 = dplyr::min_rank(dplyr::desc(.data$avg_xlw3)),
+    rank_xxlw3 = dplyr::min_rank(dplyr::desc(.data$avg_xxlw3))
+  )
+
+pitcher_pitch_rank_data <- pitcher_pitch_xxlw3_with_ranks |>
+  dplyr::filter(
+    is.finite(.data$rank_xlw3),
+    is.finite(.data$rank_xxlw3),
+    !is.na(.data$pitch_type)
+  )
+
+pitcher_pitch_rank_data |>
+  plot_scatters(
+    "rank_xlw3", "rank_xxlw3", "pitch_family",
+    "xLW3 rank (higher value = rank 1)",
+    "xxLW3 rank (higher value = rank 1)",
+    "Pitch family",
+    file.path(
+      rfcde_ana_dir,
+      sprintf("pitcher_pitch_xlw3_xxlw3_rank_scatter_%s.png", xlw3_proc_idstr)
+    )
+  )
+
+
+# Pitches/pitch types that outperforms their xxlw3 most
+pitcher_pitch_xxlw3 |>
+  dplyr::filter(n_batted_balls >= 40) |>
+  dplyr::arrange(avg_residual_xxlw3) |>
+  dplyr::select(name_full, pitch_type, n_batted_balls, avg_xxlw3, avg_residual_xxlw3) |>
+  head(5) |> 
+  gt::gt() |>
+  gt::gtsave(file.path(
+      rfcde_ana_dir,
+      sprintf("overachievers.html")
+    ))
+# Pitches/pitch types that underperforms their xxlw3 most
+pitcher_pitch_xxlw3 |>
+  dplyr::filter(n_batted_balls >= 40) |>
+  dplyr::arrange(-avg_residual_xxlw3) |>
+  dplyr::select(name_full, pitch_type, n_batted_balls, avg_xxlw3, avg_residual_xxlw3) |>
+  head(5) |> 
+  gt::gt() |>
+  gt::gtsave(file.path(
+      rfcde_ana_dir,
+      sprintf("underachievers.html")
+    ))
+# Pitches/pitch types that has lowest xxlw3 (expected to induce poor contact)
+pitcher_pitch_xxlw3 |>
+  dplyr::filter(n_batted_balls >= 40) |>
+  dplyr::arrange(avg_xxlw3) |>
+  dplyr::select(name_full, pitch_type, n_batted_balls, avg_xxlw3, avg_xlw3, avg_residual_xxlw3) |>
+  head(5) |> 
+  gt::gt() |>
+  gt::gtsave(file.path(
+      rfcde_ana_dir,
+      sprintf("leaderboard_xxlw3_top_pitchers.html")
+    ))
+# Pitches/pitch types that has highest xxlw3 (expected to give up solid contact)
+pitcher_pitch_xxlw3 |>
+  dplyr::filter(n_batted_balls >= 40) |>
+  dplyr::arrange(-avg_xxlw3) |>
+  dplyr::select(name_full, pitch_type, n_batted_balls, avg_xxlw3, avg_xlw3, avg_residual_xxlw3) |>
+  head(5) |> 
+  gt::gt() |>
+  gt::gtsave(file.path(
+      rfcde_ana_dir,
+      sprintf("leaderboard_xxlw3_btm_pitchers.html")
+    ))
+
+# fit residuals to pitcher, batter and others
+fit <- lme4::lmer(residual_xxlw3 ~ (1 | batter_id) + (1 | pitcher_id) + (1 | batter_id:pitcher_id), data = battedball_xxlw3)
+var_component <- as.data.frame(lme4::VarCorr(fit))
+# check intercept shifts by pitcher/batter
+ranefs <- lme4::ranef(fit)
+ranefs_df <- as.data.frame(ranefs)
+pitcher_effect_df <- ranefs_df |>
+  dplyr::filter(grpvar == "pitcher_id") |>
+  dplyr::mutate(
+    pitcher_id = as.integer(as.character(grp)),
+    effect_mean = condval,
+    effect_sd = condsd
+    ) |>
+  dplyr::select(pitcher_id, effect_mean, effect_sd)
+
+batter_effect_df <- ranefs_df |>
+  dplyr::filter(grpvar == "batter_id") |>
+  dplyr::mutate(
+    batter_id = as.integer(as.character(grp)),
+    effect_mean = condval,
+    effect_sd = condsd
+    ) |>
+  dplyr::select(batter_id, effect_mean, effect_sd)
+batter_nbattedballs <- battedball_xxlw3 |>
+  dplyr::group_by(batter_id) |>
+  dplyr::summarise(n_batted_balls = dplyr::n())
+batter_effect_df <- batter_effect_df |>
+  dplyr::left_join(batter_nbattedballs, by = dplyr::join_by(batter_id == batter_id)) |>
+  dplyr::left_join(player_name, by = dplyr::join_by(batter_id == player_id))
+batter_effect_df |>
+  dplyr::arrange(-effect_mean) |>
+  head(10)
+
+
+# join the pitcher effect table with xxLW3 table (all pitch types aggregated)
+pitcher_agg_xxlw3_with_effect <- pitcher_pitch_xxlw3 |>
+  dplyr::left_join(pitcher_effect_df, by = dplyr::join_by(pitcher_id == pitcher_id) ) |>
+  dplyr::group_by(pitcher_id) |>
+  dplyr::summarise(
+    name_full = dplyr::first(name_full),
+    n_batted_balls_total = sum(n_batted_balls),
+    effect_mean = dplyr::first(effect_mean),
+    effect_sd = dplyr::first(effect_sd),
+    avg_xxlw3 = sum(n_batted_balls * avg_xxlw3) / n_batted_balls_total,
+    avg_residual_xxlw3 = sum(n_batted_balls * avg_residual_xxlw3) / n_batted_balls_total,
+    )
+
+pitcher_agg_xxlw3_with_effect |>
+  dplyr::filter(n_batted_balls_total >= 40) |>
+  dplyr::arrange(effect_mean) |>
+  dplyr::select(pitcher_id, name_full, effect_mean, effect_sd, n_batted_balls_total, avg_xxlw3, avg_residual_xxlw3) |>
+  head(10) |>
+  gt::gt() |>
+  gt::gtsave(file.path(
+    rfcde_ana_dir,
+    sprintf("leaderboard_xxlw3_residual_randomEffect_top_pitchers.html")
+    ))
+
+pitcher_agg_xxlw3_with_effect |>
+  dplyr::filter(n_batted_balls_total >= 40) |>
+  dplyr::arrange(-effect_mean) |>
+  dplyr::select(pitcher_id, name_full, effect_mean, effect_sd, n_batted_balls_total, avg_xxlw3, avg_residual_xxlw3) |>
+  head(10) |>
+  gt::gt() |>
+  gt::gtsave(file.path(
+    rfcde_ana_dir,
+    sprintf("leaderboard_xxlw3_residual_randomEffect_btm_pitchers.html")
+    ))
+
+# save pitcher and batter effects
+write.csv(
+  pitcher_agg_xxlw3_with_effect,
+  file = file.path(
+    rfcde_ana_dir,
+    sprintf("residual_randomEffect_pitcher.csv")
+  ),
+  row.names = FALSE
+)
+write.csv(
+  batter_effect_df,
+  file = file.path(
+    rfcde_ana_dir,
+    sprintf("residual_randomEffect_batter.csv")
+  ),
+  row.names = FALSE
+)
+# var_signal_3 = var_component |>
+#   dplyr::filter(grp == "batter_id") |>
+#   dplyr::pull(vcov)
+# var_noise_3 = var_component |>
+#   dplyr::filter(grp == "Residual") |>
+#   dplyr::pull(vcov)
+# print(var_signal_3) # \sigma^2_\eta

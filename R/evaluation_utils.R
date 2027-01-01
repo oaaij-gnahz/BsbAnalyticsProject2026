@@ -316,3 +316,191 @@ summarize_out_of_grid_rates <- function(
     )
   }))
 }
+
+#' Calculate predictive R-squared, Pearson correlation, and RMSE.
+#' @param truth Numeric vector of target values.
+#' @param prediction Numeric vector of model predictions.
+#' @return A list with `n_events`, `r_squared`, `pearson_r`, and `rmse`.
+regression_metrics <- function(truth, prediction) {
+  if (!is.numeric(truth) || !is.numeric(prediction) ||
+      length(truth) != length(prediction)) {
+    stop("truth and prediction must be aligned numeric vectors.")
+  }
+  valid <- is.finite(truth) & is.finite(prediction)
+  truth <- truth[valid]
+  prediction <- prediction[valid]
+  n_events <- length(truth)
+  if (!n_events) {
+    return(list(
+      n_events = 0L,
+      r_squared = NA_real_,
+      pearson_r = NA_real_,
+      rmse = NA_real_
+    ))
+  }
+  squared_error <- sum((truth - prediction)^2)
+  total_sum_squares <- if (n_events >= 2L) {
+    sum((truth - mean(truth))^2)
+  } else {
+    0
+  }
+  pearson_r <- if (
+    n_events >= 2L && stats::sd(truth) > 0 && stats::sd(prediction) > 0
+  ) {
+    stats::cor(truth, prediction)
+  } else {
+    NA_real_
+  }
+  list(
+    n_events = n_events,
+    r_squared = if (total_sum_squares > 0) {
+      1 - squared_error / total_sum_squares
+    } else {
+      NA_real_
+    },
+    pearson_r = pearson_r,
+    rmse = sqrt(squared_error / n_events)
+  )
+}
+
+#' Bootstrap held-out regression metrics by resampling complete clusters.
+#' @param results Event-level table containing partition, truth, predictions, and cluster columns.
+#' @param prediction_columns Character vector of prediction column names.
+#' @param truth_column Character scalar naming the target column.
+#' @param bootstrap_reps Positive integer number of bootstrap replicates.
+#' @param bootstrap_cluster Character scalar naming the cluster-id column.
+#' @param bootstrap_seed Integer seed recorded in the output.
+#' @param split_manifest List containing held-out split number and index.
+#' @return A data frame with point estimates and percentile confidence intervals.
+bootstrap_cluster_regression_metrics <- function(
+    results, prediction_columns, truth_column, bootstrap_reps,
+    bootstrap_cluster, bootstrap_seed, split_manifest
+) {
+  required_columns <- c(
+    "partition", truth_column, prediction_columns, bootstrap_cluster
+  )
+  if (!all(required_columns %in% names(results))) {
+    stop("Regression bootstrap input is missing required columns.")
+  }
+  if (!length(prediction_columns) || anyDuplicated(prediction_columns)) {
+    stop("prediction_columns must contain unique prediction column names.")
+  }
+  if (length(bootstrap_reps) != 1L || !is.finite(bootstrap_reps) ||
+      bootstrap_reps < 1L || bootstrap_reps != as.integer(bootstrap_reps)) {
+    stop("bootstrap_reps must be a positive integer.")
+  }
+  if (length(bootstrap_seed) != 1L || !is.finite(bootstrap_seed) ||
+      bootstrap_seed != as.integer(bootstrap_seed)) {
+    stop("bootstrap_seed must be a finite integer.")
+  }
+  if (length(bootstrap_cluster) != 1L || is.na(bootstrap_cluster) ||
+      !nzchar(bootstrap_cluster)) {
+    stop("bootstrap_cluster must be one non-empty column name.")
+  }
+
+  heldout <- results[results$partition == "heldout", , drop = FALSE]
+  if (!nrow(heldout)) {
+    stop("No held-out events are available for regression metric bootstrap.")
+  }
+  cluster_ids <- as.character(heldout[[bootstrap_cluster]])
+  if (anyNA(cluster_ids) || any(!nzchar(cluster_ids))) {
+    stop(sprintf(
+      "Held-out bootstrap cluster column '%s' contains missing or empty values.",
+      bootstrap_cluster
+    ))
+  }
+  cluster_levels <- unique(cluster_ids)
+  if (length(cluster_levels) < 2L) {
+    stop("At least two held-out clusters are required for bootstrap confidence intervals.")
+  }
+  cluster_rows <- split(
+    seq_len(nrow(heldout)),
+    factor(cluster_ids, levels = cluster_levels),
+    drop = TRUE
+  )
+
+  had_random_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+  if (had_random_seed) {
+    previous_random_seed <- get(".Random.seed", envir = .GlobalEnv)
+  }
+  on.exit({
+    if (had_random_seed) {
+      assign(".Random.seed", previous_random_seed, envir = .GlobalEnv)
+    } else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) {
+      rm(".Random.seed", envir = .GlobalEnv)
+    }
+  }, add = TRUE)
+  set.seed(as.integer(bootstrap_seed))
+
+  bootstrap_values <- array(
+    NA_real_,
+    dim = c(as.integer(bootstrap_reps), length(prediction_columns), 3L),
+    dimnames = list(
+      NULL, prediction_columns, c("r_squared", "pearson_r", "rmse")
+    )
+  )
+  for (replicate in seq_len(as.integer(bootstrap_reps))) {
+    sampled_clusters <- sample.int(
+      length(cluster_rows),
+      size = length(cluster_rows),
+      replace = TRUE
+    )
+    sampled_rows <- unlist(
+      cluster_rows[sampled_clusters],
+      use.names = FALSE
+    )
+    for (prediction_column in prediction_columns) {
+      metrics <- regression_metrics(
+        heldout[[truth_column]][sampled_rows],
+        heldout[[prediction_column]][sampled_rows]
+      )
+      bootstrap_values[replicate, prediction_column, "r_squared"] <-
+        metrics$r_squared
+      bootstrap_values[replicate, prediction_column, "pearson_r"] <-
+        metrics$pearson_r
+      bootstrap_values[replicate, prediction_column, "rmse"] <-
+        metrics$rmse
+    }
+  }
+
+  do.call(rbind, lapply(prediction_columns, function(prediction_column) {
+    point_metrics <- regression_metrics(
+      heldout[[truth_column]],
+      heldout[[prediction_column]]
+    )
+    do.call(rbind, lapply(
+      c("r_squared", "pearson_r", "rmse"),
+      function(metric) {
+        draws <- bootstrap_values[, prediction_column, metric]
+        draws <- draws[is.finite(draws)]
+        interval <- if (length(draws)) {
+          stats::quantile(
+            draws,
+            probs = c(0.025, 0.975),
+            names = FALSE
+          )
+        } else {
+          c(NA_real_, NA_real_)
+        }
+        data.frame(
+          method = prediction_column,
+          metric = metric,
+          point_estimate = point_metrics[[metric]],
+          ci_lower = interval[1L],
+          ci_upper = interval[2L],
+          confidence_level = 0.95,
+          bootstrap_reps = as.integer(bootstrap_reps),
+          bootstrap_reps_with_estimate = length(draws),
+          bootstrap_cluster = bootstrap_cluster,
+          n_clusters = length(cluster_rows),
+          n_events = nrow(heldout),
+          n_finite_events = point_metrics$n_events,
+          finite_event_rate = point_metrics$n_events / nrow(heldout),
+          bootstrap_seed = as.integer(bootstrap_seed),
+          heldout_split_num = split_manifest$heldout_split_num,
+          heldout_split_idx = split_manifest$heldout_split_idx
+        )
+      }
+    ))
+  }))
+}

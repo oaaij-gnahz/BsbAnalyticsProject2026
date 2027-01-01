@@ -1,12 +1,16 @@
 source("R/cde_proc.R")
 source("R/evaluation_utils.R")
 source("R/evaluation_plot_utils.R")
+source("R/xlw3.R")
+source("R/xxlw3_utils.R")
 
 results_dir <- "output/rfcde_mvpy20261222_fullbigger"
+xlw3_model_path <- "output/xlw3/xlw3_model_xgb_xgb20261222.rds"
+xxlw3_output_dir <- file.path(results_dir, "analysis", "xxlw3_comparison")
 # required_columns <- c("pitcher_id")
 required_columns <- c("pitcher_id", "pitch_type") # defines how baselines are grouped
 plot_metadata_columns <- c(
-  "batter_id", "pitch_type", "game_id", "event_index",
+  "batter_id", "pitch_type", "bat_side", "game_id", "event_index",
   "plate_x", "plate_z", "release_speed"
 )
 
@@ -255,6 +259,236 @@ for (j in seq_along(feature_names)) {
     (baseline_bin_matrix[baseline_inside_grid, j] - 1L) * grid_strides[j]
 }
 
+# ----------------------------------------------------------------------------
+# -------Estimate xxLW3 from RFCDE and empirical-histogram CDEs--------------
+# ----------------------------------------------------------------------------
+if (!file.exists(xlw3_model_path)) {
+  stop(sprintf("Required xLW3 model file does not exist: %s", xlw3_model_path))
+}
+xlw3_model <- readRDS(xlw3_model_path)
+expected_xlw3_features <- c("launch_speed", "launch_angle", "spray_angle")
+if (!identical(feature_names, expected_xlw3_features)) {
+  stop("The tri-variate CDE response features must match the xLW3 model inputs.")
+}
+xlw3_grid <- predict_xlw3_grid(
+  as.matrix(grid[, expected_xlw3_features, drop = FALSE]),
+  xlw3_model
+)
+truth_xlw3 <- as.numeric(predict_xlw3(valid_data, xlw3_model))
+if (length(truth_xlw3) != n_valid || any(!is.finite(truth_xlw3))) {
+  stop("The xLW3 model must return one finite ground-truth prediction per scored event.")
+}
+rfcde_xxlw3_estimates <- estimate_xxlw3(
+  cde_bat = valid_pred,
+  grid_bat = as.matrix(grid[, expected_xlw3_features, drop = FALSE]),
+  xlw3_model = xlw3_model,
+  cell_volumes = cell_volumes,
+  xlw3_grid = xlw3_grid,
+  include_mode = TRUE
+)
+rfcde_xxlw3 <- rfcde_xxlw3_estimates$xxlw3
+rfcde_xxlw3_mode <- rfcde_xxlw3_estimates$xxlw3_mode
+
+combined_group_data <- rbind(
+  baseline_data[, required_columns, drop = FALSE],
+  valid_data[, required_columns, drop = FALSE]
+)
+xxlw3_group_index <- do.call(
+  interaction,
+  c(unname(combined_group_data), list(drop = TRUE, lex.order = TRUE))
+)
+n_baseline <- nrow(baseline_data)
+baseline_xxlw3 <- estimate_xxlw3_histogram_baseline(
+  training_group = xxlw3_group_index[seq_len(n_baseline)],
+  training_bin = baseline_linear_bin,
+  prediction_group = xxlw3_group_index[
+    n_baseline + seq_len(n_valid)
+  ],
+  cell_volumes = cell_volumes,
+  xlw3_grid = xlw3_grid,
+  prior_strength = BASELINE_PRIOR_STRENGTH
+)
+baseline_xxlw3_mode <- estimate_xxlw3_histogram_baseline(
+  training_group = xxlw3_group_index[seq_len(n_baseline)],
+  training_bin = baseline_linear_bin,
+  prediction_group = xxlw3_group_index[
+    n_baseline + seq_len(n_valid)
+  ],
+  cell_volumes = cell_volumes,
+  xlw3_grid = xlw3_grid,
+  prior_strength = BASELINE_PRIOR_STRENGTH,
+  estimator = "mode"
+)
+
+xxlw3_event_results <- data.frame(
+  data_index = valid_rows,
+  valid_data[, unique(c(
+    "game_id", "event_index", required_columns
+  )), drop = FALSE],
+  partition = score_partition,
+  xlw3 = truth_xlw3,
+  rfcde_xxlw3 = rfcde_xxlw3,
+  rfcde_xxlw3_mode = rfcde_xxlw3_mode,
+  baseline_xxlw3 = baseline_xxlw3,
+  baseline_xxlw3_mode = baseline_xxlw3_mode,
+  check.names = FALSE
+)
+common_xxlw3_events <- with(
+  xxlw3_event_results,
+  is.finite(xlw3) & is.finite(rfcde_xxlw3) &
+    is.finite(rfcde_xxlw3_mode) & is.finite(baseline_xxlw3) &
+    is.finite(baseline_xxlw3_mode)
+)
+xxlw3_scored_events <- xxlw3_event_results[
+  common_xxlw3_events, , drop = FALSE
+]
+if (!nrow(xxlw3_scored_events)) {
+  stop("No events have finite xLW3 targets and predictions from both methods.")
+}
+xxlw3_pitcher_pitch_results <- xxlw3_scored_events |>
+  dplyr::group_by(.data$partition, .data$pitcher_id, .data$pitch_type) |>
+  dplyr::summarise(
+    n_events = dplyr::n(),
+    xlw3 = mean(.data$xlw3),
+    rfcde_xxlw3 = mean(.data$rfcde_xxlw3),
+    rfcde_xxlw3_mode = mean(.data$rfcde_xxlw3_mode),
+    baseline_xxlw3 = mean(.data$baseline_xxlw3),
+    baseline_xxlw3_mode = mean(.data$baseline_xxlw3_mode),
+    .groups = "drop"
+  )
+xxlw3_metric_data <- list(
+  event = xxlw3_scored_events,
+  pitcher_pitch_group = xxlw3_pitcher_pitch_results
+)
+split_suffix <- if (split_manifest$heldout_split_num == 0L) {
+  "all"
+} else {
+  sprintf(
+    "k%d_fold%d",
+    split_manifest$heldout_split_num,
+    split_manifest$heldout_split_idx
+  )
+}
+
+xxlw3_comparison_table <- do.call(rbind, lapply(
+  names(xxlw3_metric_data),
+  function(level) {
+    level_data <- xxlw3_metric_data[[level]]
+    do.call(rbind, lapply(c("train", "heldout"), function(partition) {
+      partition_data <- level_data[
+        level_data$partition == partition, , drop = FALSE
+      ]
+      do.call(rbind, lapply(
+        c(
+          "rfcde_xxlw3", "rfcde_xxlw3_mode",
+          "baseline_xxlw3", "baseline_xxlw3_mode"
+        ),
+        function(prediction_column) {
+          metrics <- regression_metrics(
+            partition_data$xlw3,
+            partition_data[[prediction_column]]
+          )
+          data.frame(
+            level = level,
+            partition = partition,
+            method = c(
+              rfcde_xxlw3 = "RFCDE",
+              rfcde_xxlw3_mode = "RFCDE CDE mode",
+              baseline_xxlw3 = "Empirical histogram CDE",
+              baseline_xxlw3_mode = "Empirical histogram CDE mode"
+            )[prediction_column],
+            r_squared = metrics$r_squared,
+            pearson_r = metrics$pearson_r,
+            rmse = metrics$rmse,
+            n_samples = metrics$n_events,
+            n_events = if (level == "event") {
+              metrics$n_events
+            } else if (nrow(partition_data)) {
+              sum(partition_data$n_events)
+            } else {
+              0L
+            },
+            r_squared_ci_lower = NA_real_,
+            r_squared_ci_upper = NA_real_,
+            pearson_r_ci_lower = NA_real_,
+            pearson_r_ci_upper = NA_real_,
+            rmse_ci_lower = NA_real_,
+            rmse_ci_upper = NA_real_
+          )
+        }
+      ))
+    }))
+  }
+))
+
+xxlw3_bootstrap_ci <- bootstrap_cluster_regression_metrics(
+  results = xxlw3_scored_events,
+  prediction_columns = c(
+    "rfcde_xxlw3", "rfcde_xxlw3_mode",
+    "baseline_xxlw3", "baseline_xxlw3_mode"
+  ),
+  truth_column = "xlw3",
+  bootstrap_reps = BOOTSTRAP_REPS,
+  bootstrap_cluster = BOOTSTRAP_CLUSTER,
+  bootstrap_seed = BOOTSTRAP_SEED,
+  split_manifest = split_manifest
+)
+method_labels <- c(
+  rfcde_xxlw3 = "RFCDE",
+  rfcde_xxlw3_mode = "RFCDE CDE mode",
+  baseline_xxlw3 = "Empirical histogram CDE",
+  baseline_xxlw3_mode = "Empirical histogram CDE mode"
+)
+xxlw3_bootstrap_ci$method <- unname(method_labels[xxlw3_bootstrap_ci$method])
+for (i in seq_len(nrow(xxlw3_bootstrap_ci))) {
+  summary_row <- which(
+    xxlw3_comparison_table$level == "event" &
+      xxlw3_comparison_table$partition == "heldout" &
+      xxlw3_comparison_table$method == xxlw3_bootstrap_ci$method[i]
+  )
+  lower_column <- paste0(xxlw3_bootstrap_ci$metric[i], "_ci_lower")
+  upper_column <- paste0(xxlw3_bootstrap_ci$metric[i], "_ci_upper")
+  xxlw3_comparison_table[summary_row, lower_column] <-
+    xxlw3_bootstrap_ci$ci_lower[i]
+  xxlw3_comparison_table[summary_row, upper_column] <-
+    xxlw3_bootstrap_ci$ci_upper[i]
+}
+
+dir.create(xxlw3_output_dir, recursive = TRUE, showWarnings = FALSE)
+write.csv(
+  xxlw3_comparison_table,
+  file = file.path(
+    xxlw3_output_dir,
+    paste0("xxlw3_comparison_metrics_", split_suffix, ".csv")
+  ),
+  row.names = FALSE
+)
+write.csv(
+  xxlw3_bootstrap_ci,
+  file = file.path(
+    xxlw3_output_dir,
+    paste0("xxlw3_comparison_bootstrap_ci_", split_suffix, ".csv")
+  ),
+  row.names = FALSE
+)
+write.csv(
+  xxlw3_event_results,
+  file = file.path(
+    xxlw3_output_dir,
+    paste0("xxlw3_comparison_by_event_", split_suffix, ".csv")
+  ),
+  row.names = FALSE
+)
+write.csv(
+  xxlw3_pitcher_pitch_results,
+  file = file.path(
+    xxlw3_output_dir,
+    paste0("xxlw3_comparison_by_pitcher_pitch_", split_suffix, ".csv")
+  ),
+  row.names = FALSE
+)
+print(xxlw3_comparison_table, row.names = FALSE)
+
 # Reuse one integral per prediction row for joint scores, marginal scores, and plots.
 model_mass <- cde_probability_normalizer(valid_pred, cell_volumes)
 model_loglik <- rep(-Inf, n_valid)
@@ -296,6 +530,27 @@ baseline_marginal_loglik <- matrix(
   -Inf, nrow = n_valid, ncol = length(feature_names),
   dimnames = list(NULL, feature_names)
 )
+rfcde_marginal_mean <- matrix(
+  NA_real_, nrow = n_valid, ncol = length(feature_names),
+  dimnames = list(NULL, feature_names)
+)
+rfcde_marginal_mode <- rfcde_marginal_mean
+baseline_marginal_mean <- rfcde_marginal_mean
+baseline_marginal_mode <- rfcde_marginal_mean
+for (j in seq_along(feature_names)) {
+  marginal_mass <- eval_cde_marginal(
+    valid_pred,
+    grid,
+    cell_volumes,
+    feature = j,
+    cde_unit = "mass",
+    normalizing_mass = model_mass
+  )
+  rfcde_marginal_mean[, j] <- drop(marginal_mass %*% grid_axes[[j]])
+  rfcde_marginal_mode[, j] <- grid_axes[[j]][
+    max.col(marginal_mass, ties.method = "first")
+  ]
+}
 combined_group_data <- rbind(
   baseline_data[, required_columns, drop = FALSE], # RFCDE training data
   valid_data[, required_columns, drop = FALSE] # valid RFCDE training + held-out data
@@ -349,25 +604,33 @@ for (members in group_members) {
       !is.na(baseline_bin_matrix[baseline_members, j])
     ]
     score_in_range <- score_members[!is.na(bin_matrix[score_members, j])]
+    # marginal_counts has one empirical count per bin on feature j's axis.
+    marginal_counts <- tabulate(
+      baseline_bin_matrix[train_in_range, j],
+      nbins = grid_dimensions[j]
+    )
+    marginal_cell_mass <- (
+      marginal_counts +
+        BASELINE_PRIOR_STRENGTH *
+          axis_widths[[j]] / sum(axis_widths[[j]])
+    ) / (group_size + BASELINE_PRIOR_STRENGTH)
+    total_marginal_mass <- sum(marginal_cell_mass)
+    if (is.finite(total_marginal_mass) && total_marginal_mass > 0) {
+      marginal_probability <- marginal_cell_mass / total_marginal_mass
+      baseline_marginal_mean[score_members, j] <-
+        sum(marginal_probability * grid_axes[[j]])
+      baseline_marginal_mode[score_members, j] <-
+        grid_axes[[j]][which.max(marginal_probability)]
+    }
     if (length(score_in_range)) {
-      # marginal_counts has one empirical count per bin on feature j's axis.
-      marginal_counts <- tabulate(
-        baseline_bin_matrix[train_in_range, j],
-        nbins = grid_dimensions[j]
-      )
       score_bins <- bin_matrix[score_in_range, j]
-      smoothed_mass <- (
-        marginal_counts[score_bins] +
-          BASELINE_PRIOR_STRENGTH *
-            axis_widths[[j]][score_bins] / sum(axis_widths[[j]])
-      ) / (group_size + BASELINE_PRIOR_STRENGTH)
       if (CDE_UNIT == "density") {
         baseline_marginal_loglik[score_in_range, j] <- log(
-          smoothed_mass / axis_widths[[j]][score_bins]
+          marginal_cell_mass[score_bins] / axis_widths[[j]][score_bins]
         )
       } else if (CDE_UNIT == "mass") {
         baseline_marginal_loglik[score_in_range, j] <- log(
-          smoothed_mass
+          marginal_cell_mass[score_bins]
         )
       } else {
         stop("invalid `CDE_UNIT`: expects 'density' or 'mass'")
@@ -441,14 +704,31 @@ summary_table <- do.call(rbind, lapply(c("train", "heldout"), function(partition
   )
 }))
 
-split_suffix <- if (split_manifest$heldout_split_num == 0L) {
-  "all"
-} else {
-  sprintf(
-    "k%d_fold%d",
-    split_manifest$heldout_split_num,
-    split_manifest$heldout_split_idx
-  )
+rmse_columns <- c(
+  "rfcde_mean_rmse", "rfcde_mode_rmse",
+  "baseline_mean_rmse", "baseline_mode_rmse"
+)
+summary_table[rmse_columns] <- NA_real_
+for (j in seq_along(feature_names)) {
+  feature_name <- feature_names[j]
+  for (partition in c("train", "heldout")) {
+    score_rows <- score_partition == partition
+    summary_rows <- which(
+      summary_table$comparison == "marginal" &
+        summary_table$partition == partition &
+        summary_table$feature == feature_name
+    )
+    truth <- valid_data[[feature_name]][score_rows]
+    rmse_values <- c(
+      regression_metrics(truth, rfcde_marginal_mean[score_rows, j])$rmse,
+      regression_metrics(truth, rfcde_marginal_mode[score_rows, j])$rmse,
+      regression_metrics(truth, baseline_marginal_mean[score_rows, j])$rmse,
+      regression_metrics(truth, baseline_marginal_mode[score_rows, j])$rmse
+    )
+    for (k in seq_along(rmse_columns)) {
+      summary_table[[rmse_columns[k]]][summary_rows] <- rmse_values[k]
+    }
+  }
 }
 
 bootstrap_ci_summary <- bootstrap_likelihood_cis(
@@ -517,7 +797,17 @@ write.csv(
 )
 print(summary_table, row.names = FALSE)
 
-plot_context <- list(
+
+# ==============================================================================
+# ====================Save plotting context====================================
+# ==============================================================================
+years <- c(2026)
+source("R/data_loader.R")
+player <- get_players(years, "./data")
+player_name <- player |>
+  dplyr::select(player_id, name_full)
+
+example_plot_context <- list(
   results_dir = results_dir,
   required_columns = required_columns,
   plot_metadata_columns = plot_metadata_columns,
@@ -533,36 +823,63 @@ plot_context <- list(
   grid_dimensions = grid_dimensions,
   axis_widths = axis_widths,
   grid_axes = grid_axes,
-  cde_unit = CDE_UNIT
+  cde_unit = CDE_UNIT,
+  player_name = player_name
 )
 
-years = c(2026)
-source("R/data_loader.R")
-player <- get_players(years, "./data")
-player_name <- player |>
-  dplyr::select(player_id, name_full)
-plot_pitcher_examples(
-  "Bailey Ober", player_name, plot_context,
-  pitch_type = "CH", viz_subdir = "example2_viz_Ober_CH", cde_unit = CDE_UNIT
-  )
-plot_pitcher_examples(
-  "Bailey Ober", player_name, plot_context,
-  pitch_type = "FF", viz_subdir = "example2_viz_Ober_FF", cde_unit = CDE_UNIT
-  )
-plot_pitcher_examples(
-  "Bailey Ober", player_name, plot_context,
-  pitch_type = "ST", viz_subdir = "example2_viz_Ober_ST", cde_unit = CDE_UNIT
-  )
-###Cristopher Sánchez
-#plot_pitcher_examples(
-#  "Cristopher Sánchez", player_name, plot_context,
-#  pitch_type = "FF", viz_subdir = "example2_viz_Sanchez_FF", cde_unit = CDE_UNIT
-#  )
-plot_pitcher_examples(
-  "Cristopher Sánchez", player_name, plot_context,
-  pitch_type = "SI", viz_subdir = "example2_viz_Sanchez_SI", cde_unit = CDE_UNIT
-  )
-plot_pitcher_examples(
-  "Cristopher Sánchez", player_name, plot_context,
-  pitch_type = "CH", viz_subdir = "example2_viz_Sanchez_CH", cde_unit = CDE_UNIT
-  )
+context_fields <- c(
+  "results_dir", "required_columns", "plot_metadata_columns",
+  "feature_names", "valid_data", "valid_pred", "grid", "cell_volumes",
+  "model_mass", "baseline_data", "baseline_linear_bin",
+  "baseline_bin_matrix", "grid_dimensions", "axis_widths", "grid_axes",
+  "cde_unit", "player_name"
+)
+if (!all(context_fields %in% names(example_plot_context))) {
+  stop("The plotting context is missing required fields.")
+}
+if (nrow(example_plot_context$valid_data) !=
+    nrow(example_plot_context$valid_pred) ||
+    length(example_plot_context$model_mass) !=
+      nrow(example_plot_context$valid_pred) ||
+    nrow(example_plot_context$grid) !=
+      ncol(example_plot_context$valid_pred) ||
+    length(example_plot_context$cell_volumes) !=
+      nrow(example_plot_context$grid) ||
+    length(example_plot_context$grid_axes) !=
+      length(example_plot_context$feature_names) ||
+    !identical(
+      lengths(example_plot_context$grid_axes),
+      example_plot_context$grid_dimensions
+    ) ||
+    length(example_plot_context$axis_widths) !=
+      length(example_plot_context$grid_axes) ||
+    length(example_plot_context$baseline_linear_bin) !=
+      nrow(example_plot_context$baseline_data) ||
+    nrow(example_plot_context$baseline_bin_matrix) !=
+      nrow(example_plot_context$baseline_data) ||
+    ncol(example_plot_context$baseline_bin_matrix) !=
+      length(example_plot_context$feature_names)) {
+  stop("The plotting context dimensions are inconsistent.")
+}
+required_plot_data_columns <- c(
+  "pitcher_id", "pitch_type", "bat_side", "batter_id",
+  "game_id", "event_index", "plate_x", "plate_z", "release_speed",
+  feature_names
+)
+if (!all(required_plot_data_columns %in%
+         names(example_plot_context$valid_data))) {
+  stop("valid_data is missing columns required by the plotting helper.")
+}
+if (!all(c("player_id", "name_full") %in%
+         names(example_plot_context$player_name))) {
+  stop("player_name is missing player_id or name_full.")
+}
+
+plot_context_path <- file.path(
+  results_dir,
+  "analysis",
+  "plot_context.rds"
+)
+dir.create(dirname(plot_context_path), recursive = TRUE, showWarnings = FALSE)
+saveRDS(example_plot_context, file = plot_context_path, compress = TRUE)
+cat("Saved plotting context:", plot_context_path, "\n")
